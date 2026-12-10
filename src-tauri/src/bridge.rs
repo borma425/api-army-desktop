@@ -270,7 +270,7 @@ async fn forward(
     let body = to_army(request, group)?;
     let (reply, id) = state.army.complete(&state.secret, &body).await?;
     ensure_model(&reply, &request.model, id.clone())?;
-    let message = from_army(&reply).map_err(|error| Failure {
+    let message = from_army(&reply, request).map_err(|error| Failure {
         request_id: id.clone(),
         ..error
     })?;

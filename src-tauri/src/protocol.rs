@@ -3,6 +3,11 @@ use serde_json::{Value, json};
 
 use crate::army::Failure;
 
+const MAX_TOOL_DESCRIPTION_CHARS: usize = 4096;
+const TOOL_DESCRIPTION_NOTE: &str =
+    " … Full instructions are in the parameters schema description.";
+const UNUSED_TOOL_PARAMETER: &str = "__api_army_unused";
+
 #[derive(Deserialize)]
 pub struct Messages {
     pub model: String,
@@ -41,6 +46,18 @@ struct InputTool {
     input_schema: Value,
     #[serde(rename = "type", default)]
     kind: Option<String>,
+}
+
+impl InputTool {
+    fn takes_no_arguments(&self) -> bool {
+        let schema = &self.input_schema;
+        schema["type"] == "object"
+            && schema["additionalProperties"] == false
+            && schema["properties"]
+                .as_object()
+                .is_some_and(|properties| properties.is_empty())
+            && schema.get("patternProperties").is_none()
+    }
 }
 
 fn invalid() -> Failure {
@@ -175,10 +192,34 @@ pub fn to_army(request: &Messages, group: &str) -> Result<Value, Failure> {
             {
                 return Err(unsupported());
             }
+            let mut description = tool.description.clone();
+            let mut parameters = tool.input_schema.clone();
+            if description
+                .char_indices()
+                .nth(MAX_TOOL_DESCRIPTION_CHARS)
+                .is_some()
+            {
+                let schema_description = match parameters["description"].as_str() {
+                    Some(existing) => format!("{existing}\n\nTool instructions:\n{description}"),
+                    None => description.clone(),
+                };
+                parameters["description"] = json!(schema_description);
+
+                let preview_limit =
+                    MAX_TOOL_DESCRIPTION_CHARS - TOOL_DESCRIPTION_NOTE.chars().count();
+                let preview: String = description.chars().take(preview_limit).collect();
+                description = preview + TOOL_DESCRIPTION_NOTE;
+            }
+            if tool.takes_no_arguments() {
+                parameters["properties"][UNUSED_TOOL_PARAMETER] = json!({
+                    "type":"string",
+                    "description":"This tool takes no arguments. Leave this property omitted."
+                });
+            }
             tools.push(json!({
                 "type":"function",
                 "function": {
-                    "name":tool.name, "description":tool.description, "parameters":tool.input_schema
+                    "name":tool.name, "description":description, "parameters":parameters
                 }
             }));
         }
@@ -202,7 +243,7 @@ pub fn to_army(request: &Messages, group: &str) -> Result<Value, Failure> {
     Ok(output)
 }
 
-pub fn from_army(reply: &Value) -> Result<Value, Failure> {
+pub fn from_army(reply: &Value, request: &Messages) -> Result<Value, Failure> {
     let incompatible = || Failure::new("invalid_upstream_response", 502);
     let choice = reply.pointer("/choices/0").ok_or_else(incompatible)?;
     let message = choice.get("message").ok_or_else(incompatible)?;
@@ -217,20 +258,25 @@ pub fn from_army(reply: &Value) -> Result<Value, Failure> {
     }
     if let Some(calls) = message["tool_calls"].as_array() {
         for call in calls {
-            let input: Value = serde_json::from_str(
+            let mut input: Value = serde_json::from_str(
                 call.pointer("/function/arguments")
                     .and_then(Value::as_str)
                     .ok_or_else(incompatible)?,
             )
             .map_err(|_| incompatible())?;
-            if !input.is_object() {
-                return Err(incompatible());
-            }
+            let arguments = input.as_object_mut().ok_or_else(incompatible)?;
             let id = call["id"].as_str().ok_or_else(incompatible)?;
             let name = call
                 .pointer("/function/name")
                 .and_then(Value::as_str)
                 .ok_or_else(incompatible)?;
+            if request
+                .tools
+                .iter()
+                .any(|tool| tool.name == name && tool.takes_no_arguments())
+            {
+                arguments.remove(UNUSED_TOOL_PARAMETER);
+            }
             content.push(json!({"type":"tool_use", "id":id, "name":name, "input":input}));
         }
     }
@@ -342,7 +388,76 @@ mod tests {
     }
 
     #[test]
+    fn keeps_long_tool_instructions_within_the_army_description_limit() {
+        let short_description = "é".repeat(MAX_TOOL_DESCRIPTION_CHARS);
+        let long_description = format!("{short_description}\nUse only the requested file.");
+        let request: Messages = serde_json::from_value(json!({
+            "model":"openai/example", "max_tokens":128,
+            "messages":[{"role":"user", "content":"Read the file."}],
+            "tools":[
+                {"name":"Read", "description":long_description, "input_schema":{
+                    "type":"object", "description":"File selection.", "properties":{"path":{"type":"string"}}
+                }},
+                {"name":"List", "description":short_description, "input_schema":{"type":"object"}}
+            ]
+        })).unwrap();
+        let body = to_army(&request, "coding").unwrap();
+        let long_tool = &body["tools"][0]["function"];
+        let preview = long_tool["description"].as_str().unwrap();
+        assert_eq!(preview.chars().count(), MAX_TOOL_DESCRIPTION_CHARS);
+        assert!(preview.ends_with(TOOL_DESCRIPTION_NOTE));
+        assert_eq!(
+            long_tool["parameters"]["description"],
+            format!("File selection.\n\nTool instructions:\n{long_description}")
+        );
+        assert_eq!(
+            long_tool["parameters"]["properties"]["path"]["type"],
+            "string"
+        );
+
+        let short_tool = &body["tools"][1]["function"];
+        assert_eq!(short_tool["description"], short_description);
+        assert_eq!(short_tool["parameters"], json!({"type":"object"}));
+    }
+
+    #[test]
+    fn sends_and_restores_a_tool_with_no_arguments() {
+        let request: Messages = serde_json::from_value(json!({
+            "model":"openai/example", "max_tokens":128,
+            "messages":[{"role":"user", "content":"List the items."}],
+            "tools":[{"name":"List", "input_schema":{"type":"object","properties":{},"additionalProperties":false}}]
+        })).unwrap();
+        let body = to_army(&request, "coding").unwrap();
+        let schema = &body["tools"][0]["function"]["parameters"];
+        assert_eq!(
+            schema["properties"][UNUSED_TOOL_PARAMETER]["type"],
+            "string"
+        );
+        assert!(schema.get("required").is_none());
+        assert_eq!(schema["additionalProperties"], false);
+
+        let message = from_army(
+            &json!({
+                "id":"gen-test", "model":"openai/example",
+                "choices":[{"finish_reason":"tool_calls", "message":{
+                    "tool_calls":[{"id":"call_1","function":{
+                        "name":"List","arguments":json!({(UNUSED_TOOL_PARAMETER):""}).to_string()
+                    }}]
+                }}]
+            }),
+            &request,
+        )
+        .unwrap();
+        assert_eq!(message["content"][0]["input"], json!({}));
+    }
+
+    #[test]
     fn converts_tool_use_and_closes_sse_once() {
+        let request: Messages = serde_json::from_value(json!({
+            "model":"anthropic/example", "max_tokens":128,
+            "messages":[{"role":"user", "content":"Read the file."}]
+        }))
+        .unwrap();
         let message = from_army(&json!({
             "id":"gen-test", "model":"anthropic/example",
             "choices":[{"finish_reason":"tool_calls", "message":{
@@ -350,7 +465,7 @@ mod tests {
                 "tool_calls":[{"id":"call_1","function":{"name":"Read","arguments":"{\"path\":\"example.txt\"}"}}]
             }}],
             "usage":{"prompt_tokens":12,"completion_tokens":8}
-        })).unwrap();
+        }), &request).unwrap();
         assert_eq!(message["stop_reason"], "tool_use");
         assert_eq!(message["content"][1]["input"]["path"], "example.txt");
         let events = stream_events(&message);
@@ -379,10 +494,13 @@ mod tests {
             "unsupported_content"
         );
         assert!(
-            from_army(&json!({
-                "id":"gen-test","model":"model",
-                "choices":[{"finish_reason":"tool_calls","message":{"content":null}}]
-            }))
+            from_army(
+                &json!({
+                    "id":"gen-test","model":"model",
+                    "choices":[{"finish_reason":"tool_calls","message":{"content":null}}]
+                }),
+                &request
+            )
             .is_err()
         );
     }
