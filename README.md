@@ -7,7 +7,7 @@ API Army is an open-source desktop connector for the Borminto API Army service. 
 1. Install Antigravity and the official Claude Code extension, version 2.1.242 or later.
 2. Connect with an API Army application or group key. Saving it in the system credential store is optional.
 3. Choose a group and a text model. Run the compatibility check, then open Claude Code.
-4. Keep API Army open during the session. Use **Stop connection** to revoke the local session.
+4. Complete Antigravity’s first-run setup if prompted, then open its Claude Code panel. Keep API Army open during the session. Use **Stop connection** to revoke the local session.
 
 The compatibility check makes two short requests through your key. Verified models from outside the Claude family are labeled experimental. The API currently sends its text after the upstream answer finishes. The connector supports text and client tool calls and has its own MIT license. Claude Code, Antigravity, and the API service have their own licensing and access requirements.
 

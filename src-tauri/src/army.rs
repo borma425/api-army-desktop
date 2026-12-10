@@ -209,14 +209,13 @@ impl Army {
         }
 
         if let Some(ref mut failure) = failure {
-            if let Ok(value) = serde_json::from_slice::<Value>(&body) {
-                if let Some(code) = value
+            if let Ok(value) = serde_json::from_slice::<Value>(&body)
+                && let Some(code) = value
                     .pointer("/error/code")
                     .and_then(Value::as_str)
                     .filter(|code| safe_id(code) && code.len() <= 64 && !code.starts_with("army_"))
-                {
-                    failure.code = code.into();
-                }
+            {
+                failure.code = code.into();
             }
             return Err(failure.clone());
         }
