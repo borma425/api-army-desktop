@@ -1,0 +1,417 @@
+use std::{
+    collections::VecDeque,
+    convert::Infallible,
+    sync::{Arc, Mutex},
+};
+
+use axum::{
+    Json, Router,
+    extract::{DefaultBodyLimit, Path, State, rejection::JsonRejection},
+    http::{HeaderMap, HeaderValue, StatusCode, header},
+    response::{IntoResponse, Response, Sse, sse::Event},
+    routing::{get, post},
+};
+use serde::Serialize;
+use serde_json::{Value, json};
+use subtle::ConstantTimeEq;
+use tokio::{net::TcpListener, sync::watch, task::JoinHandle};
+use zeroize::Zeroizing;
+
+use crate::{
+    army::{Army, Failure, Model, ensure_model},
+    protocol::{Messages, from_army, stream_events, to_army},
+};
+
+pub type Secret = Arc<Zeroizing<String>>;
+
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Diagnostic {
+    at: String,
+    model: String,
+    code: String,
+    request_id: Option<String>,
+}
+
+#[derive(Clone, Default)]
+pub struct Journal(Arc<Mutex<VecDeque<Diagnostic>>>);
+
+impl Journal {
+    pub fn record(&self, model: &str, code: &str, request_id: Option<String>) {
+        if let Ok(mut entries) = self.0.lock() {
+            if entries.len() == 25 {
+                entries.pop_back();
+            }
+            entries.push_front(Diagnostic {
+                at: chrono::Utc::now().to_rfc3339(),
+                model: model.to_owned(),
+                code: code.to_owned(),
+                request_id,
+            });
+        }
+    }
+
+    pub fn read(&self) -> Vec<Diagnostic> {
+        self.0
+            .lock()
+            .map(|entries| entries.iter().cloned().collect())
+            .unwrap_or_default()
+    }
+
+    pub fn clear(&self) {
+        if let Ok(mut entries) = self.0.lock() {
+            entries.clear();
+        }
+    }
+}
+
+#[derive(Clone)]
+struct BridgeState {
+    army: Army,
+    secret: Secret,
+    journal: Journal,
+    token: Secret,
+    authority: String,
+    group: String,
+    models: Vec<Model>,
+    stopped: watch::Receiver<bool>,
+}
+
+pub struct Bridge {
+    pub url: String,
+    pub token: Secret,
+    pub group: String,
+    pub model_ids: Vec<String>,
+    task: JoinHandle<()>,
+    stop: watch::Sender<bool>,
+}
+
+impl Bridge {
+    pub async fn start(
+        army: Army,
+        secret: Secret,
+        journal: Journal,
+        group: String,
+        models: Vec<Model>,
+    ) -> Result<Self, Failure> {
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .map_err(|_| Failure::new("local_connection_failed", 503))?;
+        let authority = listener
+            .local_addr()
+            .map_err(|_| Failure::new("local_connection_failed", 503))?
+            .to_string();
+        let token = Arc::new(Zeroizing::new(format!(
+            "{}{}",
+            uuid::Uuid::new_v4().simple(),
+            uuid::Uuid::new_v4().simple()
+        )));
+        let model_ids = models.iter().map(|model| model.id.clone()).collect();
+        let (stop, stopped) = watch::channel(false);
+        let state = BridgeState {
+            army,
+            secret,
+            journal,
+            token: token.clone(),
+            authority: authority.clone(),
+            group: group.clone(),
+            models,
+            stopped,
+        };
+
+        let router = Router::new()
+            .route("/v1/models", get(list_models))
+            .route("/v1/models/{*id}", get(find_model))
+            .route("/v1/messages", post(messages))
+            .layer(DefaultBodyLimit::max(12 * 1024 * 1024))
+            .with_state(state);
+        let task = tokio::spawn(async move {
+            let _ = axum::serve(listener, router).await;
+        });
+
+        Ok(Self {
+            url: format!("http://{authority}"),
+            token,
+            group,
+            model_ids,
+            task,
+            stop,
+        })
+    }
+}
+
+impl Drop for Bridge {
+    fn drop(&mut self) {
+        let _ = self.stop.send(true);
+        self.task.abort();
+    }
+}
+
+fn authorized(headers: &HeaderMap, state: &BridgeState) -> bool {
+    if *state.stopped.borrow()
+        || headers.contains_key(header::ORIGIN)
+        || headers
+            .get(header::HOST)
+            .and_then(|host| host.to_str().ok())
+            != Some(&state.authority)
+    {
+        return false;
+    }
+    let bearer = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|value| value.to_str().ok()?.strip_prefix("Bearer "));
+    let api_key = headers
+        .get("x-api-key")
+        .and_then(|value| value.to_str().ok());
+    bearer
+        .or(api_key)
+        .is_some_and(|candidate| bool::from(candidate.as_bytes().ct_eq(state.token.as_bytes())))
+}
+
+fn model_data(model: &Model) -> Value {
+    let created = model
+        .created
+        .and_then(|timestamp| chrono::DateTime::from_timestamp(timestamp, 0));
+    json!({
+        "id":model.id, "type":"model", "display_name":model.id,
+        "created_at":created.unwrap_or_default().to_rfc3339()
+    })
+}
+
+async fn list_models(State(state): State<BridgeState>, headers: HeaderMap) -> Response {
+    if !authorized(&headers, &state) {
+        return failure_response(Failure::new("invalid_local_token", 401));
+    }
+    let items = state.models.iter().map(model_data).collect::<Vec<_>>();
+    Json(json!({
+        "data":items, "has_more":false, "first_id":items.first().map(|item| &item["id"]),
+        "last_id":items.last().map(|item| &item["id"])
+    }))
+    .into_response()
+}
+
+async fn find_model(
+    State(state): State<BridgeState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Response {
+    if !authorized(&headers, &state) {
+        return failure_response(Failure::new("invalid_local_token", 401));
+    }
+    match state.models.iter().find(|model| model.id == id) {
+        Some(model) => Json(model_data(model)).into_response(),
+        None => failure_response(Failure::new("model_unavailable", 404)),
+    }
+}
+
+async fn messages(
+    State(state): State<BridgeState>,
+    headers: HeaderMap,
+    body: Result<Json<Messages>, JsonRejection>,
+) -> Response {
+    if !authorized(&headers, &state) {
+        return failure_response(Failure::new("invalid_local_token", 401));
+    }
+    let request = match body {
+        Ok(Json(request)) => request,
+        Err(error) if error.status() == StatusCode::PAYLOAD_TOO_LARGE => {
+            return failure_response(Failure::new("request_too_large", 413));
+        }
+        Err(_) => return failure_response(Failure::new("invalid_request", 400)),
+    };
+    if !state.models.iter().any(|model| model.id == request.model) {
+        return failure_response(Failure::new("model_not_verified", 404));
+    }
+    let mut stopped = state.stopped.clone();
+    let result = tokio::select! {
+        _ = stopped.wait_for(|stopped| *stopped) => Err(Failure::new("local_connection_closed", 503)),
+        result = forward(&state, &request) => result,
+    };
+
+    match result {
+        Ok((message, id)) => {
+            state
+                .journal
+                .record(&request.model, "completed", id.clone());
+            let mut response = if request.stream {
+                let events = stream_events(&message).into_iter().map(|(name, data)| {
+                    Ok::<_, Infallible>(Event::default().event(name).data(data.to_string()))
+                });
+                Sse::new(futures_util::stream::iter(events)).into_response()
+            } else {
+                Json(message).into_response()
+            };
+            add_request_id(&mut response, id.as_deref());
+            response
+        }
+        Err(error) => {
+            state
+                .journal
+                .record(&request.model, &error.code, error.request_id.clone());
+            failure_response(error)
+        }
+    }
+}
+
+async fn forward(
+    state: &BridgeState,
+    request: &Messages,
+) -> Result<(Value, Option<String>), Failure> {
+    let body = to_army(request, &state.group)?;
+    let (reply, id) = state.army.complete(&state.secret, &body).await?;
+    ensure_model(&reply, &request.model, id.clone())?;
+    let message = from_army(&reply).map_err(|error| Failure {
+        request_id: id.clone(),
+        ..error
+    })?;
+    Ok((message, id))
+}
+
+fn add_request_id(response: &mut Response, id: Option<&str>) {
+    if let Some(value) = id.and_then(|id| HeaderValue::from_str(id).ok()) {
+        response.headers_mut().insert("x-request-id", value.clone());
+        response.headers_mut().insert("request-id", value);
+    }
+}
+
+fn failure_response(error: Failure) -> Response {
+    let status = StatusCode::from_u16(error.status).unwrap_or(StatusCode::BAD_GATEWAY);
+    let kind = match error.status {
+        400 | 402 | 413 | 422 => "invalid_request_error",
+        401 => "authentication_error",
+        403 => "permission_error",
+        404 => "not_found_error",
+        429 => "rate_limit_error",
+        503 => "overloaded_error",
+        _ => "api_error",
+    };
+    let message = match error.code.as_str() {
+        "invalid_local_token" => "Reopen the managed session from API Army.",
+        "invalid_api_key" => "Reconnect with a valid API Army key.",
+        "model_not_verified" => "Verify this model in API Army and reopen Claude Code.",
+        "tools_unsupported" | "unsupported_content" => {
+            "The request uses a capability unavailable through the selected API Army model."
+        }
+        "upstream_timeout" => "API Army timed out while waiting for the selected model.",
+        "request_too_large" => "The request exceeds the API Army desktop size limit.",
+        _ => "API Army could not complete the request. Check Diagnostics for details.",
+    };
+    let mut response = (
+        status,
+        Json(json!({
+            "type":"error", "error":{"type":kind, "message":message},
+            "request_id":error.request_id
+        })),
+    )
+        .into_response();
+    add_request_id(&mut response, error.request_id.as_deref());
+    if let Some(value) = error
+        .retry_after
+        .and_then(|seconds| HeaderValue::from_str(&seconds.to_string()).ok())
+    {
+        response.headers_mut().insert(header::RETRY_AFTER, value);
+    }
+    response
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn authenticates_locally_and_sends_only_the_pinned_route_to_army() {
+        let fake = Router::new().route(
+            "/api/v1/chat/completions",
+            post(|headers: HeaderMap, Json(body): Json<Value>| async move {
+                assert_eq!(headers[header::AUTHORIZATION], "Bearer qa-upstream");
+                assert_eq!(body["group"], "qa-coding");
+                assert_eq!(body["models"], json!(["anthropic/qa-model"]));
+                assert_eq!(body["stream"], false);
+                (
+                    [("x-request-id", "qa-reply")],
+                    Json(json!({
+                        "id":"gen-qa", "model":"anthropic/qa-model",
+                        "choices":[{"finish_reason":"stop","message":{"content":"All set."}}],
+                        "usage":{"prompt_tokens":4,"completion_tokens":3}
+                    })),
+                )
+            }),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}/api/v1/", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, fake).await.unwrap() });
+        let journal = Journal::default();
+        let bridge = Bridge::start(
+            Army::for_test(base.parse().unwrap()),
+            Arc::new(Zeroizing::new("qa-upstream".into())),
+            journal.clone(),
+            "qa-coding".into(),
+            vec![Model {
+                id: "anthropic/qa-model".into(),
+                owned_by: "anthropic".into(),
+                created: None,
+                output_modalities: vec!["text".into()],
+                groups: vec!["qa-coding".into()],
+            }],
+        )
+        .await
+        .unwrap();
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let list = format!("{}/v1/models", bridge.url);
+        assert_eq!(client.get(&list).send().await.unwrap().status(), 401);
+        assert_eq!(
+            client
+                .get(&list)
+                .bearer_auth(bridge.token.as_str())
+                .header(header::ORIGIN, "http://localhost")
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            401
+        );
+        assert_eq!(
+            client
+                .get(format!("{list}/anthropic%2Fqa-model"))
+                .bearer_auth(bridge.token.as_str())
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            200
+        );
+
+        let endpoint = format!("{}/v1/messages", bridge.url);
+        let mut request = json!({
+            "model":"other/model","max_tokens":64,"stream":true,
+            "messages":[{"role":"user","content":"Hello"}]
+        });
+        let response = client
+            .post(&endpoint)
+            .bearer_auth(bridge.token.as_str())
+            .json(&request)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 404);
+
+        request["model"] = json!("anthropic/qa-model");
+        let response = client
+            .post(&endpoint)
+            .bearer_auth(bridge.token.as_str())
+            .json(&request)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 200);
+        assert_eq!(response.headers()["x-request-id"], "qa-reply");
+        let events = response.text().await.unwrap();
+        assert!(events.contains("event: message_start"));
+        assert!(events.contains("All set."));
+        assert!(events.contains("event: message_stop"));
+        assert_eq!(journal.read()[0].request_id.as_deref(), Some("qa-reply"));
+
+        drop(bridge);
+        server.abort();
+    }
+}

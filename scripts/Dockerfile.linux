@@ -1,0 +1,18 @@
+FROM node:22-bookworm-slim AS node
+FROM ubuntu:22.04
+
+ENV DEBIAN_FRONTEND=noninteractive
+RUN apt-get update -qq && apt-get install -y --no-install-recommends \
+    build-essential ca-certificates curl file git libappindicator3-dev libdbus-1-dev \
+    librsvg2-dev libssl-dev libwebkit2gtk-4.1-dev patchelf pkg-config xvfb xauth \
+    && rm -rf /var/lib/apt/lists/*
+
+COPY --from=node /usr/local/bin/node /usr/local/bin/node
+COPY --from=node /usr/local/lib/node_modules/ /usr/local/lib/node_modules/
+RUN ln -s /usr/local/lib/node_modules/npm/bin/npm-cli.js /usr/local/bin/npm \
+    && ln -s /usr/local/lib/node_modules/npm/bin/npx-cli.js /usr/local/bin/npx
+
+ENV CARGO_HOME=/opt/cargo RUSTUP_HOME=/opt/rustup PATH=/opt/cargo/bin:$PATH
+RUN curl -fsSL https://sh.rustup.rs | sh -s -- -y --profile minimal --component rustfmt --component clippy \
+    && chmod -R a+rX /opt/cargo /opt/rustup
+WORKDIR /work

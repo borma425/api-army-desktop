@@ -1,0 +1,6 @@
+{
+  "identifier": "desktop",
+  "description": "Open native pickers in the desktop window.",
+  "windows": ["main"],
+  "permissions": ["dialog:allow-open"]
+}
