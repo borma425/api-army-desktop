@@ -210,6 +210,7 @@ pub fn launch(options: Launch<'_>) -> Result<(), Failure> {
     .map_err(|_| Failure::new("profile_write_failed", 500))?;
     write_json(&user_settings, &json!({
         "claudeCode.disableLoginPrompt":true,
+            "claudeCode.initialPermissionMode":"default",
         "claudeCode.environmentVariables":variables.iter().map(|(name, value)| json!({"name":name, "value":value})).collect::<Vec<_>>(),
         "extensions.autoUpdate":false,
         "extensions.autoCheckUpdates":false,
