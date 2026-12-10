@@ -8,7 +8,7 @@ use std::{
 use serde::Serialize;
 use serde_json::{Value, json};
 
-use crate::army::Failure;
+use crate::{army::Failure, bridge::ModelRoute};
 
 const EXTENSION: &str = "anthropic.claude-code";
 const MINIMUM: (u64, u64, u64) = (2, 1, 242);
@@ -78,13 +78,15 @@ fn find_extension(home: &Path) -> Option<Extension> {
     .max_by_key(|extension| extension.number)
 }
 
-fn find_executable() -> Option<PathBuf> {
+fn find_executable(_home: &Path) -> Option<PathBuf> {
     let mut candidates = Vec::new();
     #[cfg(target_os = "linux")]
     candidates.extend([
+        _home.join(".local/bin/antigravity-ide"),
         "/usr/bin/antigravity-ide".into(),
-        "/usr/bin/antigravity".into(),
+        _home.join(".local/bin/antigravity"),
         "/usr/local/bin/antigravity".into(),
+        "/usr/bin/antigravity".into(),
         "/opt/Antigravity/antigravity".into(),
     ]);
     #[cfg(target_os = "macos")]
@@ -121,7 +123,7 @@ fn find_executable() -> Option<PathBuf> {
 pub fn inspect(home: &Path) -> IdeStatus {
     let extension = find_extension(home);
     IdeStatus {
-        executable: find_executable(),
+        executable: find_executable(home),
         extension_supported: extension
             .as_ref()
             .is_some_and(|extension| extension.number >= MINIMUM),
@@ -137,13 +139,13 @@ pub struct Launch<'a> {
     pub url: &'a str,
     pub token: &'a str,
     pub selected: &'a str,
-    pub models: &'a [String],
+    pub models: &'a [ModelRoute],
 }
 
 pub fn launch(options: Launch<'_>) -> Result<(), Failure> {
     let executable = options
         .executable
-        .or_else(find_executable)
+        .or_else(|| find_executable(options.home))
         .filter(|path| path.is_absolute() && path.is_file())
         .ok_or_else(|| Failure::new("ide_missing", 404))?;
     let extension =
@@ -172,13 +174,18 @@ pub fn launch(options: Launch<'_>) -> Result<(), Failure> {
     let entries = options
         .models
         .iter()
-        .map(|model| {
-            let description = if model.starts_with("anthropic/") || model.starts_with("claude-") {
-                "API Army"
+        .map(|route| {
+            let model = &route.model;
+            let compatibility = if model.owned_by != "anthropic" && !model.id.starts_with("claude-")
+            {
+                "Experimental"
+            } else if route.verified {
+                "Tools verified"
             } else {
-                "API Army · Experimental"
+                "Tools unverified"
             };
-            json!({"model":model, "label":model, "description":description})
+            let description = format!("API Army · {} · {compatibility}", route.group);
+            json!({"model":model.id, "label":model.id, "description":description})
         })
         .collect::<Vec<_>>();
     let variables = [
@@ -229,7 +236,7 @@ pub fn launch(options: Launch<'_>) -> Result<(), Failure> {
                 .parent()
                 .ok_or_else(|| Failure::new("profile_write_failed", 500))?,
         )
-        .arg("--new-window")
+        .arg("--reuse-window")
         .env_remove("ANTHROPIC_API_KEY")
         .env_remove("CLAUDE_CODE_OAUTH_TOKEN")
         .env_remove("CLAUDE_CODE_USE_BEDROCK")

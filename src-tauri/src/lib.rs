@@ -12,7 +12,7 @@ use std::{
 };
 
 use army::{Army, Failure, KeyStatus, Model, valid_key, verify_model};
-use bridge::{Bridge, Diagnostic, Journal, Secret};
+use bridge::{Bridge, Diagnostic, Journal, ModelRoute, Secret};
 use ide::{IdeStatus, Launch};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -284,6 +284,34 @@ fn validate_selection(connection: &Connection, group: &str, model: &str) -> Resu
     Ok(())
 }
 
+fn catalog_routes(
+    catalog: &[Model],
+    key_group: Option<&str>,
+    preferred_group: &str,
+    verified: &Verified,
+) -> Vec<ModelRoute> {
+    catalog
+        .iter()
+        .filter(|model| model.is_text())
+        .filter_map(|model| {
+            let eligible = |group: &&String| key_group.is_none_or(|scope| scope == group.as_str());
+            let group = model
+                .groups
+                .iter()
+                .filter(eligible)
+                .find(|group| group.as_str() == preferred_group)
+                .or_else(|| model.groups.iter().filter(eligible).min())?;
+            Some(ModelRoute {
+                verified: verified
+                    .get(group)
+                    .is_some_and(|models| models.contains(&model.id)),
+                model: model.clone(),
+                group: group.clone(),
+            })
+        })
+        .collect()
+}
+
 #[tauri::command]
 async fn inspect_ide(app: State<'_, App>) -> Result<IdeStatus, Failure> {
     let home = app.home.clone();
@@ -303,28 +331,16 @@ async fn open_ide(
     let mut session = app.session.lock().await;
     let connection = session.connection.as_ref().ok_or_else(disconnected)?;
     validate_selection(connection, &group, &model)?;
-    let verified = connection
-        .verified
-        .get(&group)
-        .filter(|items| items.contains(&model))
-        .ok_or_else(|| Failure::new("model_not_verified", 404))?;
-    let models = connection
-        .models
-        .iter()
-        .filter(|entry| {
-            entry.is_text() && entry.groups.contains(&group) && verified.contains(&entry.id)
-        })
-        .cloned()
-        .collect::<Vec<_>>();
-    let ids = models
-        .iter()
-        .map(|model| model.id.clone())
-        .collect::<Vec<_>>();
-
+    let models = catalog_routes(
+        &connection.models,
+        connection.key.group.as_deref(),
+        &group,
+        &connection.verified,
+    );
     let next = if session
         .bridge
         .as_ref()
-        .is_some_and(|bridge| bridge.group == group && bridge.model_ids == ids)
+        .is_some_and(|bridge| bridge.models == models)
     {
         None
     } else {
@@ -333,8 +349,7 @@ async fn open_ide(
                 app.army.clone(),
                 connection.secret.clone(),
                 app.journal.clone(),
-                group,
-                models,
+                models.clone(),
             )
             .await?,
         )
@@ -357,7 +372,7 @@ async fn open_ide(
             url: &url,
             token: &token,
             selected: &selected,
-            models: &ids,
+            models: &models,
         })
     })
     .await
@@ -417,4 +432,36 @@ pub fn run() {
                 ide::clear_profile_token(&app.root);
             }
         });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn catalog_routes_include_every_text_provider_and_respect_key_scope() {
+        let catalog: Vec<Model> = serde_json::from_value(serde_json::json!([
+            {"id":"anthropic/claude", "owned_by":"anthropic", "output_modalities":["text"], "groups":["group-3"]},
+            {"id":"openai/gpt", "owned_by":"openai", "output_modalities":["text"], "groups":["group-2","group-1"]},
+            {"id":"openai/image", "owned_by":"openai", "output_modalities":["image"], "groups":["group-1"]}
+        ])).unwrap();
+        let verified = Verified::from([("group-3".into(), vec!["anthropic/claude".into()])]);
+
+        let routes = catalog_routes(&catalog, None, "group-3", &verified);
+        assert_eq!(routes.len(), 2);
+        assert_eq!(routes[0].model.id, "anthropic/claude");
+        assert_eq!(routes[0].group, "group-3");
+        assert!(routes[0].verified);
+        assert_eq!(routes[1].model.id, "openai/gpt");
+        assert_eq!(routes[1].group, "group-1");
+        assert!(!routes[1].verified);
+
+        let routes = catalog_routes(&catalog, None, "group-2", &verified);
+        assert_eq!(routes[1].group, "group-2");
+
+        let routes = catalog_routes(&catalog, Some("group-2"), "group-2", &verified);
+        assert_eq!(routes.len(), 1);
+        assert_eq!(routes[0].model.id, "openai/gpt");
+        assert_eq!(routes[0].group, "group-2");
+    }
 }

@@ -65,6 +65,13 @@ impl Journal {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ModelRoute {
+    pub model: Model,
+    pub group: String,
+    pub verified: bool,
+}
+
 #[derive(Clone)]
 struct BridgeState {
     army: Army,
@@ -72,16 +79,14 @@ struct BridgeState {
     journal: Journal,
     token: Secret,
     authority: String,
-    group: String,
-    models: Vec<Model>,
+    models: Vec<ModelRoute>,
     stopped: watch::Receiver<bool>,
 }
 
 pub struct Bridge {
     pub url: String,
     pub token: Secret,
-    pub group: String,
-    pub model_ids: Vec<String>,
+    pub models: Vec<ModelRoute>,
     task: JoinHandle<()>,
     stop: watch::Sender<bool>,
 }
@@ -91,8 +96,7 @@ impl Bridge {
         army: Army,
         secret: Secret,
         journal: Journal,
-        group: String,
-        models: Vec<Model>,
+        models: Vec<ModelRoute>,
     ) -> Result<Self, Failure> {
         let listener = TcpListener::bind("127.0.0.1:0")
             .await
@@ -106,7 +110,6 @@ impl Bridge {
             uuid::Uuid::new_v4().simple(),
             uuid::Uuid::new_v4().simple()
         )));
-        let model_ids = models.iter().map(|model| model.id.clone()).collect();
         let (stop, stopped) = watch::channel(false);
         let state = BridgeState {
             army,
@@ -114,8 +117,7 @@ impl Bridge {
             journal,
             token: token.clone(),
             authority: authority.clone(),
-            group: group.clone(),
-            models,
+            models: models.clone(),
             stopped,
         };
 
@@ -132,8 +134,7 @@ impl Bridge {
         Ok(Self {
             url: format!("http://{authority}"),
             token,
-            group,
-            model_ids,
+            models,
             task,
             stop,
         })
@@ -182,7 +183,11 @@ async fn list_models(State(state): State<BridgeState>, headers: HeaderMap) -> Re
     if !authorized(&headers, &state) {
         return failure_response(Failure::new("invalid_local_token", 401));
     }
-    let items = state.models.iter().map(model_data).collect::<Vec<_>>();
+    let items = state
+        .models
+        .iter()
+        .map(|route| model_data(&route.model))
+        .collect::<Vec<_>>();
     Json(json!({
         "data":items, "has_more":false, "first_id":items.first().map(|item| &item["id"]),
         "last_id":items.last().map(|item| &item["id"])
@@ -198,8 +203,8 @@ async fn find_model(
     if !authorized(&headers, &state) {
         return failure_response(Failure::new("invalid_local_token", 401));
     }
-    match state.models.iter().find(|model| model.id == id) {
-        Some(model) => Json(model_data(model)).into_response(),
+    match state.models.iter().find(|route| route.model.id == id) {
+        Some(route) => Json(model_data(&route.model)).into_response(),
         None => failure_response(Failure::new("model_unavailable", 404)),
     }
 }
@@ -219,13 +224,17 @@ async fn messages(
         }
         Err(_) => return failure_response(Failure::new("invalid_request", 400)),
     };
-    if !state.models.iter().any(|model| model.id == request.model) {
-        return failure_response(Failure::new("model_not_verified", 404));
-    }
+    let Some(route) = state
+        .models
+        .iter()
+        .find(|route| route.model.id == request.model)
+    else {
+        return failure_response(Failure::new("model_unavailable", 404));
+    };
     let mut stopped = state.stopped.clone();
     let result = tokio::select! {
         _ = stopped.wait_for(|stopped| *stopped) => Err(Failure::new("local_connection_closed", 503)),
-        result = forward(&state, &request) => result,
+        result = forward(&state, &request, &route.group) => result,
     };
 
     match result {
@@ -256,8 +265,9 @@ async fn messages(
 async fn forward(
     state: &BridgeState,
     request: &Messages,
+    group: &str,
 ) -> Result<(Value, Option<String>), Failure> {
-    let body = to_army(request, &state.group)?;
+    let body = to_army(request, group)?;
     let (reply, id) = state.army.complete(&state.secret, &body).await?;
     ensure_model(&reply, &request.model, id.clone())?;
     let message = from_army(&reply).map_err(|error| Failure {
@@ -288,7 +298,9 @@ fn failure_response(error: Failure) -> Response {
     let message = match error.code.as_str() {
         "invalid_local_token" => "Reopen the managed session from API Army.",
         "invalid_api_key" => "Reconnect with a valid API Army key.",
-        "model_not_verified" => "Verify this model in API Army and reopen Claude Code.",
+        "model_unavailable" => {
+            "This model is outside the current API Army catalog. Refresh the catalog and reopen Claude Code."
+        }
         "tools_unsupported" | "unsupported_content" => {
             "The request uses a capability unavailable through the selected API Army model."
         }
@@ -319,18 +331,24 @@ mod tests {
     use super::*;
 
     #[tokio::test]
-    async fn authenticates_locally_and_sends_only_the_pinned_route_to_army() {
+    async fn authenticates_locally_and_routes_models_to_their_own_groups() {
         let fake = Router::new().route(
             "/api/v1/chat/completions",
             post(|headers: HeaderMap, Json(body): Json<Value>| async move {
                 assert_eq!(headers[header::AUTHORIZATION], "Bearer qa-upstream");
-                assert_eq!(body["group"], "qa-coding");
-                assert_eq!(body["models"], json!(["anthropic/qa-model"]));
+                let model = body["models"][0].as_str().unwrap();
+                let group = match model {
+                    "anthropic/qa-model" => "qa-claude",
+                    "openai/qa-model" => "qa-chatgpt",
+                    _ => panic!("unexpected model {model}"),
+                };
+                assert_eq!(body["models"], json!([model]));
+                assert_eq!(body["group"], group);
                 assert_eq!(body["stream"], false);
                 (
                     [("x-request-id", "qa-reply")],
                     Json(json!({
-                        "id":"gen-qa", "model":"anthropic/qa-model",
+                        "id":"gen-qa", "model":model,
                         "choices":[{"finish_reason":"stop","message":{"content":"All set."}}],
                         "usage":{"prompt_tokens":4,"completion_tokens":3}
                     })),
@@ -345,14 +363,20 @@ mod tests {
             Army::for_test(base.parse().unwrap()),
             Arc::new(Zeroizing::new("qa-upstream".into())),
             journal.clone(),
-            "qa-coding".into(),
-            vec![Model {
-                id: "anthropic/qa-model".into(),
-                owned_by: "anthropic".into(),
-                created: None,
-                output_modalities: vec!["text".into()],
-                groups: vec!["qa-coding".into()],
-            }],
+            [("anthropic", "qa-claude"), ("openai", "qa-chatgpt")]
+                .into_iter()
+                .map(|(provider, group)| ModelRoute {
+                    model: Model {
+                        id: format!("{provider}/qa-model"),
+                        owned_by: provider.into(),
+                        created: None,
+                        output_modalities: vec!["text".into()],
+                        groups: vec![group.into()],
+                    },
+                    group: group.into(),
+                    verified: false,
+                })
+                .collect(),
         )
         .await
         .unwrap();
@@ -395,21 +419,24 @@ mod tests {
             .unwrap();
         assert_eq!(response.status(), 404);
 
-        request["model"] = json!("anthropic/qa-model");
-        let response = client
-            .post(&endpoint)
-            .bearer_auth(bridge.token.as_str())
-            .json(&request)
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(response.status(), 200);
-        assert_eq!(response.headers()["x-request-id"], "qa-reply");
-        let events = response.text().await.unwrap();
-        assert!(events.contains("event: message_start"));
-        assert!(events.contains("All set."));
-        assert!(events.contains("event: message_stop"));
-        assert_eq!(journal.read()[0].request_id.as_deref(), Some("qa-reply"));
+        for model in ["anthropic/qa-model", "openai/qa-model"] {
+            request["model"] = json!(model);
+            let response = client
+                .post(&endpoint)
+                .bearer_auth(bridge.token.as_str())
+                .json(&request)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(response.status(), 200);
+            assert_eq!(response.headers()["x-request-id"], "qa-reply");
+            let events = response.text().await.unwrap();
+            assert!(events.contains("event: message_start"));
+            assert!(events.contains(model));
+            assert!(events.contains("All set."));
+            assert!(events.contains("event: message_stop"));
+            assert_eq!(journal.read()[0].request_id.as_deref(), Some("qa-reply"));
+        }
 
         drop(bridge);
         server.abort();

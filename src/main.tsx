@@ -337,12 +337,12 @@ function App() {
                 <p className="hint">{!isText(model) ? t.imageOnlyDescription : !modelGroup ? t.groupNeeded
                   : state === "experimental" ? t.experimentalDescription : verified ? t.verifiedDescription : t.untestedDescription}</p>
                 {modelGroup && isText(model) && <div className="selection-actions">
-                  {verified && !canLaunch && <p className="hint setup-hint">{t.setupHint}</p>}
-                  {verified && <button className="primary" type="button" disabled={Boolean(busy)} onClick={launch}>
+                  {!canLaunch && <p className="hint setup-hint">{t.setupHint}</p>}
+                  <button className="primary" type="button" disabled={Boolean(busy)} onClick={launch}>
                     {busy === "open" ? <LoaderCircle size={17} className="spin" /> : <ArrowUpRight size={17} aria-hidden="true" />}
                     {busy === "open" ? t.opening : canLaunch ? t.open : t.setup}
-                  </button>}
-                  <button className={verified ? "secondary" : "primary"} type="button" disabled={Boolean(busy)} onClick={test}>
+                  </button>
+                  <button className="secondary" type="button" disabled={Boolean(busy)} onClick={test}>
                     {busy === "test" ? <LoaderCircle size={17} className="spin" /> : <Activity size={17} aria-hidden="true" />}
                     {busy === "test" ? t.testing : verified ? t.retest : t.test}
                   </button>
