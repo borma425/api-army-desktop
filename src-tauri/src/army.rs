@@ -255,21 +255,25 @@ pub async fn verify_model(
         "type": "function",
         "function": {
             "name": "army_connection_check",
-            "description": "Returns a short connection-check marker.",
-            "parameters": {"type": "object", "properties": {}, "additionalProperties": false}
+            "description": "Returns a short connectivity marker for a QA label.",
+            "parameters": {
+                "type": "object",
+                "properties": {"label": {"type": "string"}},
+                "required": ["label"],
+                "additionalProperties": false
+            }
         }
     });
     let prompt = json!({
         "role": "user",
-        "content": "Call army_connection_check once. Then include its exact result in your final answer."
+        "content": "Call the army_connection_check tool once with label 'check'. After receiving the result, repeat its marker exactly."
     });
     let (reply, id) = army
         .complete(
             secret,
             &json!({
                 "models": [model], "group": group, "messages": [prompt], "tools": [tool],
-                "tool_choice": {"type":"function", "function":{"name":"army_connection_check"}},
-                "parallel_tool_calls": false, "max_tokens": 512
+                "tool_choice": "auto", "max_tokens": 384
             }),
         )
         .await?;
@@ -284,7 +288,7 @@ pub async fn verify_model(
                     .pointer("/function/arguments")
                     .and_then(Value::as_str)
                     .and_then(|args| serde_json::from_str::<Value>(args).ok())
-                    .is_some_and(|args| args.is_object())
+                    .is_some_and(|args| args.get("label").and_then(Value::as_str) == Some("check"))
         })
         .ok_or_else(|| Failure {
             request_id: id.clone(),
@@ -296,8 +300,8 @@ pub async fn verify_model(
         .complete(
             secret,
             &json!({
-                "models": [model], "group": group, "tools": [tool], "tool_choice": "none",
-                "max_tokens": 512, "messages": [
+                "models": [model], "group": group, "tools": [tool], "tool_choice": "auto",
+                "max_tokens": 384, "messages": [
                     prompt,
                     {"role":"assistant", "content": null, "tool_calls":[call]},
                     {"role":"tool", "tool_call_id":call["id"], "content":marker}
@@ -327,5 +331,57 @@ pub fn ensure_model(value: &Value, model: &str, request_id: Option<String>) -> R
             request_id,
             ..Failure::new("unexpected_model", 502)
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::{Json, Router, routing::post};
+    use tokio::net::TcpListener;
+
+    #[tokio::test]
+    async fn uses_a_typed_tool_and_accepts_only_the_expected_tool_result() {
+        let model = "openai/qa-model";
+        let router = Router::new().route(
+            "/api/v1/chat/completions",
+            post(move |Json(body): Json<Value>| async move {
+                assert_eq!(body["models"], json!([model]));
+                assert_eq!(body["group"], "qa-tools");
+                assert_eq!(body["tool_choice"], "auto");
+                assert!(body.get("parallel_tool_calls").is_none());
+                assert_eq!(
+                    body.pointer("/tools/0/function/parameters/required"),
+                    Some(&json!(["label"]))
+                );
+                let messages = body["messages"].as_array().unwrap();
+                let result = if messages.len() == 1 {
+                    json!({"tool_calls":[{
+                        "id":"call_qa", "type":"function",
+                        "function":{"name":"army_connection_check","arguments":"{\"label\":\"check\"}"}
+                    }]})
+                } else {
+                    assert_eq!(messages[2]["tool_call_id"], "call_qa");
+                    json!({"content":messages[2]["content"]})
+                };
+                (
+                    [("x-request-id", "qa-tool-check")],
+                    Json(json!({"model":model, "choices":[{"message":result}]})),
+                )
+            }),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}/api/v1/", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        let result = verify_model(
+            &Army::for_test(base.parse().unwrap()),
+            "qa-upstream",
+            "qa-tools",
+            model,
+        )
+        .await;
+
+        assert_eq!(result.unwrap().as_deref(), Some("qa-tool-check"));
+        server.abort();
     }
 }
