@@ -194,6 +194,12 @@ pub fn to_army(request: &Messages, group: &str) -> Result<Value, Failure> {
             }
             let mut description = tool.description.clone();
             let mut parameters = tool.input_schema.clone();
+            if parameters["additionalProperties"]
+                .as_object()
+                .is_some_and(|schema| schema.is_empty())
+            {
+                parameters["additionalProperties"] = json!(true);
+            }
             if description
                 .char_indices()
                 .nth(MAX_TOOL_DESCRIPTION_CHARS)
@@ -449,6 +455,28 @@ mod tests {
         )
         .unwrap();
         assert_eq!(message["content"][0]["input"], json!({}));
+    }
+
+    #[test]
+    fn normalizes_unrestricted_additional_tool_properties() {
+        let constrained = json!({"type":"string"});
+        let request: Messages = serde_json::from_value(json!({
+            "model":"openai/example", "max_tokens":128,
+            "messages":[{"role":"user", "content":"Review the plan."}],
+            "tools":[
+                {"name":"ExitPlanMode","input_schema":{"type":"object","properties":{},"additionalProperties":{}}},
+                {"name":"Constrained","input_schema":{"type":"object","additionalProperties":constrained}}
+            ]
+        })).unwrap();
+        let body = to_army(&request, "coding").unwrap();
+        assert_eq!(
+            body["tools"][0]["function"]["parameters"]["additionalProperties"],
+            true
+        );
+        assert_eq!(
+            body["tools"][1]["function"]["parameters"]["additionalProperties"],
+            constrained
+        );
     }
 
     #[test]
