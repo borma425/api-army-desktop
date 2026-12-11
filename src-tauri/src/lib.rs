@@ -355,7 +355,7 @@ async fn check_models(
             Err(error) => {
                 app.journal
                     .record(&model, &error.code, error.request_id.clone());
-                if matches!(error.status, 401 | 402 | 429) {
+                if key_blocks_model_checks(&error) {
                     interrupted = Some(error);
                     break;
                 }
@@ -378,6 +378,17 @@ async fn check_models(
 
 fn disconnected() -> Failure {
     Failure::new("not_connected", 401)
+}
+
+fn key_blocks_model_checks(error: &Failure) -> bool {
+    matches!(
+        error.code.as_str(),
+        "invalid_api_key"
+            | "key_disabled"
+            | "application_disabled"
+            | "quota_exhausted"
+            | "rate_limited"
+    )
 }
 
 fn catalog_routes(
@@ -568,6 +579,23 @@ pub fn run() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_model_pool_limit_does_not_stop_checks_for_other_models() {
+        assert!(!key_blocks_model_checks(&Failure::new(
+            "pool_exhausted",
+            429
+        )));
+        assert!(key_blocks_model_checks(&Failure::new("rate_limited", 429)));
+        assert!(key_blocks_model_checks(&Failure::new(
+            "invalid_api_key",
+            401
+        )));
+        assert!(key_blocks_model_checks(&Failure::new(
+            "quota_exhausted",
+            402
+        )));
+    }
 
     #[test]
     fn catalog_routes_offer_only_verified_pairs_and_respect_key_scope() {
