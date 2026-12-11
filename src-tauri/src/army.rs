@@ -250,7 +250,7 @@ pub async fn complete_message(
     secret: &str,
     group: &str,
     request: &crate::protocol::Messages,
-) -> Result<(Value, Option<String>), Failure> {
+) -> Result<(Value, Option<String>, Option<crate::usage::Tokens>), Failure> {
     let body = crate::protocol::to_army(request, group)?;
     let (reply, id) = army.complete(secret, &body).await?;
     ensure_model(&reply, &request.model, id.clone())?;
@@ -258,7 +258,7 @@ pub async fn complete_message(
         request_id: id.clone(),
         ..error
     })?;
-    Ok((message, id))
+    Ok((message, id, crate::usage::Tokens::from_upstream(&reply)))
 }
 
 pub struct ProbePace {
@@ -292,10 +292,10 @@ impl ProbePace {
             start
         };
         tokio::time::sleep_until(start).await;
-        tokio::time::timeout(
-            Duration::from_secs(35),
-            complete_message(army, secret, group, request),
-        )
+        tokio::time::timeout(Duration::from_secs(35), async {
+            let (message, request_id, _) = complete_message(army, secret, group, request).await?;
+            Ok((message, request_id))
+        })
         .await
         .unwrap_or_else(|_| Err(Failure::new("upstream_timeout", 503)))
     }

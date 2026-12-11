@@ -1,7 +1,7 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "API Army",
-  "version": "0.3.4",
+  "version": "0.4.0",
   "identifier": "com.borminto.api-army",
   "build": {
     "beforeDevCommand": "npm run dev",
@@ -31,7 +31,7 @@
     "targets": "all",
     "category": "DeveloperTool",
     "publisher": "Borminto",
-    "shortDescription": "Connect Claude Code to API Army.",
+    "shortDescription": "Connect Claude Code and Codex to API Army.",
     "license": "MIT",
     "licenseFile": "../LICENSE",
     "icon": ["icons/32x32.png", "icons/128x128.png", "icons/128x128@2x.png", "icons/icon.icns", "icons/icon.ico"],

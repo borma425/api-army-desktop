@@ -14,6 +14,7 @@ import { ModelGraph, type Model, type ModelSelection } from "./model-graph";
 import { UpdateActions, useAppUpdate } from "./app-update";
 import mark from "./mark.svg";
 import claudeIcon from "./providers/claude-64.png";
+import codexIcon from "./providers/codex-64.png";
 import "./style.css";
 
 type KeyStatus = {
@@ -31,12 +32,14 @@ type KeyStatus = {
   };
 };
 type View = { key: KeyStatus; models: Model[]; verified: Record<string, string[]>; checkedAt: number; remembered: boolean; storageWarning: boolean };
-type Ide = { executable: string | null; claudeExecutable: string | null; extensionVersion: string | null; extensionSupported: boolean };
+type Ide = { executable: string | null; claudeExecutable: string | null; extensionVersion: string | null; extensionSupported: boolean; codexExecutable: string | null; codexExtensionVersion: string | null };
 type Harness = "antigravity" | "claude";
 type Failure = { code: string; status: number; retryAfter?: number; requestId?: string };
 type Diagnostic = { at: string; model: string; code: string; requestId: string | null };
 type Page = "models" | "integration" | "diagnostics";
-type Action = "restore" | "connect" | "refresh" | "scan" | "toggle" | "open" | "disconnect" | "ide" | "log";
+type Integration = "claude" | "codex";
+type UsageRow = { client: string; model: string; requests: number; input: number; output: number; cached: number; cacheWrite: number; estimatedUsd: number | null; unpricedRequests: number };
+type Action = "restore" | "connect" | "refresh" | "scan" | Integration | "appearance" | "open" | "disconnect" | "ide" | "log";
 type CheckProgress = { tested: number; total: number };
 
 const CATALOG_SYNC_INTERVAL = 15 * 60 * 1000;
@@ -163,6 +166,9 @@ function App() {
   const [claudeExecutable, setClaudeExecutable] = useState<string | null>(null);
   const [workspace, setWorkspace] = useState<string | null>(null);
   const [claudeEnabled, setClaudeEnabled] = useState(false);
+  const [codexEnabled, setCodexEnabled] = useState(false);
+  const [claudeAppearance, setClaudeAppearance] = useState<boolean | null>(null);
+  const integrationEnabled = claudeEnabled || codexEnabled;
   const scanInFlight = useRef(false);
   const [checkProgress, setCheckProgress] = useState<CheckProgress | null>(null);
   const [usageRequested, setUsageRequested] = useState(false);
@@ -174,6 +180,8 @@ function App() {
   useEffect(() => {
     void invoke<Ide>("inspect_ide").then(setIde, () => undefined);
     void invoke<boolean>("claude_enabled").then(setClaudeEnabled, (reason: unknown) => setError(failure(reason)));
+    void invoke<boolean>("codex_enabled").then(setCodexEnabled, (reason: unknown) => setError(failure(reason)));
+    void invoke<boolean | null>("claude_appearance").then(setClaudeAppearance, () => undefined);
     void invoke<View | null>("initialize").then((next) => {
       if (next) acceptConnection(next);
     }, (reason: unknown) => setError(failure(reason))).finally(() => setBusy(null));
@@ -261,6 +269,7 @@ function App() {
       setReveal(false);
       setPage("models");
       setClaudeEnabled(false);
+      setCodexEnabled(false);
     });
   }
 
@@ -268,6 +277,7 @@ function App() {
     void run("disconnect", () => invoke("disconnect"), () => {
       setView(null);
       setClaudeEnabled(false);
+      setCodexEnabled(false);
       setPage("models");
       setNotice("disconnected");
     });
@@ -282,12 +292,15 @@ function App() {
       return next;
     } finally {
       setCheckProgress(null);
-      setClaudeEnabled(await invoke<boolean>("claude_enabled").catch(() => claudeEnabled));
+      await Promise.all([
+        invoke<boolean>("claude_enabled").then(setClaudeEnabled, () => undefined),
+        invoke<boolean>("codex_enabled").then(setCodexEnabled, () => undefined),
+      ]);
     }
   }
 
   useEffect(() => {
-    if (!claudeEnabled) return;
+    if (!integrationEnabled) return;
     let active = true;
     async function sync() {
       if (scanInFlight.current) return;
@@ -296,9 +309,12 @@ function App() {
         const next = await invoke<View>("sync_catalog");
         if (active) setView(next);
       } catch {
-        const enabled = await invoke<boolean>("claude_enabled").catch(() => true);
-        if (active) setClaudeEnabled(enabled);
+        // Keep the last catalog visible when the connection is unavailable.
       } finally {
+        await Promise.all([
+          invoke<boolean>("claude_enabled").then((value) => { if (active) setClaudeEnabled(value); }, () => undefined),
+          invoke<boolean>("codex_enabled").then((value) => { if (active) setCodexEnabled(value); }, () => undefined),
+        ]);
         scanInFlight.current = false;
       }
     }
@@ -307,26 +323,38 @@ function App() {
       active = false;
       window.clearInterval(timer);
     };
-  }, [claudeEnabled]);
+  }, [integrationEnabled]);
 
   function scanModels() {
     void run("scan", () => checkModels(true), () => setNotice("scanComplete"));
   }
 
-  function toggleClaude() {
+  function toggleIntegration(client: Integration) {
     if (!view) return;
-    void run("toggle", async () => {
-      if (!claudeEnabled) {
-        await checkModels(false);
-      }
-      return invoke<boolean>("set_claude_enabled", {
-        enabled: !claudeEnabled,
+    const enabled = client === "claude" ? claudeEnabled : codexEnabled;
+    void run(client, async () => {
+      if (!enabled) await checkModels(false);
+      return invoke<boolean>(`set_${client}_enabled`, {
+        enabled: !enabled,
         group: modelGroup || null,
         model: model?.id ?? null,
       });
-    }, (enabled) => {
-      setClaudeEnabled(enabled);
-      setNotice(enabled ? "claudeOn" : "claudeOff");
+    }, (next) => {
+      if (client === "claude") {
+        setClaudeEnabled(next);
+        setNotice(next ? "claudeOn" : "claudeOff");
+      } else {
+        setCodexEnabled(next);
+        setNotice(next ? "codexOn" : "codexOff");
+      }
+    });
+  }
+
+  function changeAppearance(value: string) {
+    const newLook = value === "default" ? null : value === "new";
+    void run("appearance", () => invoke("set_claude_appearance", { newLook }), () => {
+      setClaudeAppearance(newLook);
+      setNotice("appearanceSaved");
     });
   }
 
@@ -405,7 +433,7 @@ function App() {
           <section className="connect">
             <div className="lead-icon"><KeyRound size={25} aria-hidden="true" /></div>
             <h1>{t.authTitle}</h1>
-            <p className="intro">{t.authBody}<bdi dir="ltr" className="brand-reference">Claude Code.</bdi></p>
+            <p className="intro">{t.authBody}<bdi dir="ltr" className="brand-reference">Claude Code and Codex.</bdi></p>
             <form onSubmit={connect}>
               <label htmlFor="army-key">{t.key}</label>
               <div className="key-input">
@@ -475,8 +503,8 @@ function App() {
                 <span className="badge ready"><Check size={13} aria-hidden="true" />{t.ready}</span>
                 {modelGroup && <span className="selection-group"><Layers3 size={14} aria-hidden="true" /><bdi>{modelGroup}</bdi></span>}
               </div>
-              <p className="hint">{claudeEnabled ? t.changeModel : t.defaultOnEnable}</p>
-              {!claudeEnabled && <button className="secondary" type="button" onClick={() => go("integration")}>
+              <p className="hint">{integrationEnabled ? t.changeModel : t.defaultOnEnable}</p>
+              {!integrationEnabled && <button className="secondary" type="button" onClick={() => go("integration")}>
                 <Link2 size={16} aria-hidden="true" />{t.integration}
               </button>}
             </section>}
@@ -492,8 +520,8 @@ function App() {
                 <h2 id="claude-integration">{t.code}</h2>
                 <p>{!view ? t.connectToEnable : claudeEnabled ? t.activeClaude : t.ideBody}</p>
               </div>
-              <IntegrationSwitch name={t.code} enabled={claudeEnabled} pending={busy === "toggle"}
-                disabled={!view || launchDisabled} onToggle={toggleClaude} />
+              <IntegrationSwitch name={t.code} enabled={claudeEnabled} pending={busy === "claude"}
+                disabled={!view || launchDisabled} onToggle={() => toggleIntegration("claude")} />
             </header>
             <Setting icon={<Terminal size={20} />} title={t.cli}
               description={claudeExecutable || ide?.claudeExecutable ? <code dir="ltr">{claudeExecutable || ide?.claudeExecutable}</code> : t.cliMissing}>
@@ -511,12 +539,41 @@ function App() {
               description={ide?.extensionSupported ? <code dir="ltr">{ide.extensionVersion}</code> : ide?.extensionVersion ? t.extensionOld : t.extensionMissing}>
               <button type="button" className="secondary" disabled={Boolean(busy)} onClick={() => void run("ide", () => invoke<Ide>("inspect_ide"), setIde)}>{t.recheck}</button>
             </Setting>
+            {ide?.extensionSupported && <Setting icon={<Monitor size={20} />} title={t.claudeAppearance} description={t.appearanceDescription}>
+              <select className="secondary appearance-select" aria-label={t.claudeAppearance} disabled={launchDisabled}
+                value={claudeAppearance === null ? "default" : claudeAppearance ? "new" : "classic"}
+                onChange={(event) => changeAppearance(event.target.value)}>
+                <option value="default">{t.appearanceDefault}</option>
+                <option value="new">{t.appearanceNew}</option>
+                <option value="classic">{t.appearanceClassic}</option>
+              </select>
+            </Setting>}
+          </section>
+          <section className="settings-list integration-panel" aria-labelledby="codex-integration">
+            <header className="integration-panel-heading">
+              <span className="integration-icon"><img src={codexIcon} width={26} height={26} alt="" /></span>
+              <div>
+                <h2 id="codex-integration">Codex</h2>
+                <p>{!view ? t.connectToEnable : codexEnabled ? t.activeCodex : t.codexBody}</p>
+              </div>
+              <IntegrationSwitch name="Codex" enabled={codexEnabled} pending={busy === "codex"}
+                disabled={!view || launchDisabled} onToggle={() => toggleIntegration("codex")} />
+            </header>
+            <Setting icon={<Terminal size={20} />} title={t.codexCli}
+              description={ide?.codexExecutable ? <code dir="ltr">{ide.codexExecutable}</code> : t.codexCliMissing} />
+            <Setting icon={<CodeXml size={20} />} title={t.codexExtension}
+              description={ide?.codexExtensionVersion ? <code dir="ltr">{ide.codexExtensionVersion}</code> : t.codexExtensionMissing}>
+              <button type="button" className="secondary" disabled={launchDisabled} onClick={() => void run("ide", () => invoke<Ide>("inspect_ide"), setIde)}>{t.recheck}</button>
+              <button type="button" className="secondary" disabled={launchDisabled || !(ide?.executable || executable)} onClick={() => openClient("antigravity")}>{t.open}</button>
+            </Setting>
+          </section>
+          <section className="settings-list" aria-label={t.integrationSettings}>
             <Setting icon={<FolderOpen size={20} />} title={t.workspace}
               description={workspace ? <code dir="ltr">{workspace}</code> : t.workspaceEmpty}>
               {workspace && <button type="button" className="text-button" onClick={() => setWorkspace(null)}>{t.clearFolder}</button>}
               <button type="button" className="secondary" disabled={Boolean(busy)} onClick={() => selectPath("workspace")}>{t.folder}</button>
             </Setting>
-            {view && <Setting icon={<Activity size={20} />} title={t.modelCheck} description={claudeEnabled ? t.autoCheckHint : t.checkHint}>
+            {view && <Setting icon={<Activity size={20} />} title={t.modelCheck} description={integrationEnabled ? t.autoCheckHint : t.checkHint}>
               <button type="button" className="secondary" disabled={launchDisabled} onClick={scanModels}>{t.checkModels}</button>
             </Setting>}
           </section>
@@ -526,6 +583,7 @@ function App() {
             </Setting>
           </div>
           {view && <>
+            <SessionUsage />
             <UsagePanel view={view} t={t} />
             <Setting icon={<LockKeyhole size={20} />} title={t.storage} description={view.remembered ? t.stored : t.memory}>
               <button className="secondary disconnect" type="button" disabled={Boolean(busy)} onClick={disconnect}>{t.disconnect}</button>
@@ -553,12 +611,64 @@ function App() {
   </div>;
 }
 
-function Setting({ icon, title, description, children }: { icon: ReactNode; title: string; description: ReactNode; children: ReactNode }) {
+function Setting({ icon, title, description, children }: { icon: ReactNode; title: string; description: ReactNode; children?: ReactNode }) {
   return <div className="setting">
     <span className="setting-icon" aria-hidden="true">{icon}</span>
     <div className="setting-description"><strong>{title}</strong><span>{description}</span></div>
-    <div className="setting-actions">{children}</div>
+    {children && <div className="setting-actions">{children}</div>}
   </div>;
+}
+
+const usd = new Intl.NumberFormat("en-US", { style: "currency", currency: "USD", maximumFractionDigits: 6 });
+const usageNumber = new Intl.NumberFormat("en-US");
+
+function SessionUsage() {
+  const [expanded, setExpanded] = useState(false);
+  const [rows, setRows] = useState<UsageRow[]>();
+  const [unavailable, setUnavailable] = useState(false);
+  useEffect(() => {
+    if (!expanded) return;
+    let active = true;
+    function refresh() {
+      void invoke<UsageRow[]>("session_usage").then((next) => {
+        if (active) {
+          setRows(next);
+          setUnavailable(false);
+        }
+      }, () => { if (active) setUnavailable(true); });
+    }
+    refresh();
+    const timer = window.setInterval(refresh, 5000);
+    return () => {
+      active = false;
+      window.clearInterval(timer);
+    };
+  }, [expanded]);
+
+  const priced = rows?.filter((row) => row.estimatedUsd !== null) ?? [];
+  const total = priced.reduce((sum, row) => sum + (row.estimatedUsd ?? 0), 0);
+  return <details className="usage session-usage" onToggle={(event) => setExpanded(event.currentTarget.open)}>
+    <summary><Activity size={18} aria-hidden="true" /><strong>{copy.sessionUsage}</strong>
+      {priced.length > 0 && <span className="usage-cost">{usd.format(total)}</span>}
+      <ArrowDown size={16} aria-hidden="true" />
+    </summary>
+    <p>{copy.sessionUsageDescription}</p>
+    {unavailable && <p>{copy.sessionUsageUnavailable}</p>}
+    {!rows && !unavailable && <p>{copy.loading}</p>}
+    {rows?.length === 0 && <p>{copy.sessionUsageEmpty}</p>}
+    {rows?.map((row) => <section key={row.client + row.model} className="usage-model">
+      <header><div><strong><code>{row.model}</code></strong><small>{row.client} · {usageNumber.format(row.requests)} {row.requests === 1 ? "request" : "requests"}</small></div>
+        <span className="usage-cost">{row.estimatedUsd === null ? copy.unpriced : usd.format(row.estimatedUsd)}</span>
+      </header>
+      <dl>
+        <div><dt>{copy.inputTokens}</dt><dd>{usageNumber.format(row.input)}</dd></div>
+        <div><dt>{copy.outputTokens}</dt><dd>{usageNumber.format(row.output)}</dd></div>
+        {row.cached > 0 && <div><dt>{copy.cachedTokens}</dt><dd>{usageNumber.format(row.cached)}</dd></div>}
+        {row.cacheWrite > 0 && <div><dt>{copy.cacheWriteTokens}</dt><dd>{usageNumber.format(row.cacheWrite)}</dd></div>}
+        {row.unpricedRequests > 0 && <div><dt>{copy.unpricedRequests}</dt><dd>{usageNumber.format(row.unpricedRequests)}</dd></div>}
+      </dl>
+    </section>)}
+  </details>;
 }
 
 function UsagePanel({ view, t }: { view: View; t: Copy }) {

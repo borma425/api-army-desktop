@@ -667,6 +667,7 @@ input::placeholder { color: var(--soft); opacity: 1; }
 .update-setting { margin-block-start: 14px; }
 
 .settings { max-inline-size: 900px; }
+.settings > .integration-panel + .settings-list { margin-block-start: 12px; }
 .settings-list { overflow: clip; }
 .integration-panel-heading {
   display: grid;
@@ -711,6 +712,14 @@ input::placeholder { color: var(--soft); opacity: 1; }
 .usage dl { margin-block: 9px 15px; }
 .usage dl div { display: flex; justify-content: space-between; gap: 12px; border-block-start: 1px solid var(--stroke); padding-block: 6px; }
 .usage dd { font-variant-numeric: tabular-nums; }
+.appearance-select { min-block-size: 40px; font: inherit; font-size: .87rem; }
+.usage-cost { color: var(--accent); font-variant-numeric: tabular-nums; white-space: nowrap; }
+.session-usage > p { margin-block: 0 12px; }
+.usage-model { padding-block-start: 10px; border-block-start: 1px solid var(--stroke); }
+.usage-model header { display: flex; justify-content: space-between; gap: 12px; }
+.usage-model header > div { min-inline-size: 0; }
+.usage-model small { display: block; color: var(--soft); margin-block-start: 3px; }
+
 .log-row { display: flex; align-items: center; gap: 10px; padding: 12px; }
 .log-row > svg { color: var(--accent); }
 .log-row > div { min-inline-size: 0; flex: 1; }

@@ -20,6 +20,8 @@ pub struct IdeStatus {
     pub claude_executable: Option<PathBuf>,
     pub extension_version: Option<String>,
     pub extension_supported: bool,
+    pub codex_executable: Option<PathBuf>,
+    pub codex_extension_version: Option<String>,
 }
 
 struct Extension {
@@ -36,7 +38,8 @@ fn version_number(version: &str) -> Option<(u64, u64, u64)> {
     ))
 }
 
-fn find_extension(home: &Path) -> Option<Extension> {
+fn find_extension(home: &Path, id: &str) -> Option<Extension> {
+    let (publisher, extension_name) = id.split_once('.')?;
     [
         ".antigravity-ide",
         ".antigravity",
@@ -53,7 +56,7 @@ fn find_extension(home: &Path) -> Option<Extension> {
         if !name
             .to_str()?
             .to_ascii_lowercase()
-            .starts_with(&format!("{EXTENSION}-"))
+            .starts_with(&format!("{id}-"))
         {
             return None;
         }
@@ -62,8 +65,8 @@ fn find_extension(home: &Path) -> Option<Extension> {
         let manifest: Value = serde_json::from_slice(&bytes).ok()?;
         if !manifest["publisher"]
             .as_str()?
-            .eq_ignore_ascii_case("anthropic")
-            || manifest["name"] != "claude-code"
+            .eq_ignore_ascii_case(publisher)
+            || manifest["name"] != extension_name
         {
             return None;
         }
@@ -116,10 +119,37 @@ fn find_executable(_home: &Path) -> Option<PathBuf> {
         .find(|candidate: &PathBuf| candidate.is_file())
 }
 
+fn codex_executable(home: &Path) -> Option<PathBuf> {
+    let name = if cfg!(windows) { "codex.exe" } else { "codex" };
+    let path = env::var_os("PATH").unwrap_or_default();
+    let system_paths = env::split_paths(&path).filter(|path| path.is_absolute());
+    let mut candidates = vec![home.join(".local/bin"), home.join(".cargo/bin")];
+    #[cfg(target_os = "macos")]
+    candidates.push("/opt/homebrew/bin".into());
+    #[cfg(target_os = "windows")]
+    if let Some(app_data) = env::var_os("APPDATA") {
+        candidates.push(PathBuf::from(app_data).join("npm"));
+    }
+    candidates.extend(system_paths);
+    candidates.into_iter().find_map(|dir| {
+        let candidate = dir.join(name);
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+        #[cfg(target_os = "windows")]
+        if dir.join("codex.cmd").is_file() {
+            return Some(dir.join("codex.cmd"));
+        }
+        None
+    })
+}
+
 pub fn inspect(home: &Path) -> IdeStatus {
-    let extension = find_extension(home);
+    let extension = find_extension(home, EXTENSION);
     IdeStatus {
         executable: find_executable(home),
+        codex_executable: codex_executable(home),
+        codex_extension_version: find_extension(home, "openai.chatgpt").map(|item| item.version),
         claude_executable: crate::claude::find(home),
         extension_supported: extension
             .as_ref()

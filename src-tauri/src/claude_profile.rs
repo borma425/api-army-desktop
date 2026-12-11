@@ -252,6 +252,42 @@ fn prepare(
     Ok(files)
 }
 
+const NEW_LOOK: &str = "claudeCode.newLook";
+
+fn appearance_path(home: &Path, config: &Path) -> PathBuf {
+    let name = if config.join("Antigravity IDE").is_dir()
+        || home.join(".antigravity-ide/extensions").is_dir()
+    {
+        "Antigravity IDE"
+    } else {
+        "Antigravity"
+    };
+    config.join(name).join("User/settings.json")
+}
+
+pub fn appearance(home: &Path, config: &Path) -> Result<Option<bool>, Failure> {
+    let path = appearance_path(home, config);
+    let source = read(&path).map_err(|_| write_error())?;
+    let settings = parse(source.as_deref().unwrap_or("{}")).map_err(|_| write_error())?;
+    Ok(settings[NEW_LOOK].as_bool())
+}
+
+pub fn set_appearance(home: &Path, config: &Path, enabled: Option<bool>) -> Result<(), Failure> {
+    let path = appearance_path(home, config);
+    let before = read(&path).map_err(|_| write_error())?;
+    if before.is_none() && enabled.is_none() {
+        return Ok(());
+    }
+    let document = document(before.as_deref().unwrap_or("{}")).map_err(|_| write_error())?;
+    let root = document.object_value_or_create().ok_or_else(write_error)?;
+    let value = enabled.map(Value::Bool);
+    set(&root, NEW_LOOK, value.as_ref());
+    if read(&path).map_err(|_| write_error())? != before {
+        return Err(Failure::new("claude_settings_changed", 409));
+    }
+    ide::write_file(&path, &document.to_string()).map_err(|_| write_error())
+}
+
 fn default_settings(selected: &str) -> [(Option<&'static str>, &'static str, Value); 6] {
     [
         (None, "model", json!(selected)),
@@ -529,6 +565,8 @@ mod tests {
             Arc::new(zeroize::Zeroizing::new("test".into())),
             crate::bridge::Journal::default(),
             vec![route("old/model")],
+            crate::bridge::Client::Claude,
+            crate::usage::Usage::default(),
         )
         .await
         .unwrap();

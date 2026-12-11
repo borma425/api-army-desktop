@@ -2,9 +2,12 @@ mod army;
 mod bridge;
 mod claude;
 mod claude_profile;
+mod codex_profile;
 mod ide;
 mod protocol;
+mod responses;
 mod updater;
+mod usage;
 
 use std::{
     collections::BTreeMap,
@@ -15,8 +18,9 @@ use std::{
 };
 
 use army::{Army, Failure, KeyStatus, Model, ProbePace, valid_key, verify_model};
-use bridge::{Bridge, Diagnostic, Journal, ModelRoute, Secret};
+use bridge::{Bridge, Client, Diagnostic, Journal, ModelRoute, Secret};
 use claude_profile::ClaudeProfile;
+use codex_profile::CodexProfile;
 use futures_util::{StreamExt, stream};
 use ide::{IdeStatus, StandardLaunch};
 use serde::{Deserialize, Serialize};
@@ -120,11 +124,19 @@ struct View {
 struct Session {
     connection: Option<Connection>,
     claude: Option<ActiveClaude>,
+    codex: Option<ActiveCodex>,
     stored_key: bool,
 }
 
 struct ActiveClaude {
     profile: ClaudeProfile,
+    bridge: Bridge,
+    preferred_group: String,
+    picker_synced: bool,
+}
+
+struct ActiveCodex {
+    profile: CodexProfile,
     bridge: Bridge,
     preferred_group: String,
     picker_synced: bool,
@@ -140,6 +152,7 @@ enum Harness {
 struct App {
     army: Army,
     journal: Journal,
+    usage: usage::Usage,
     session: Mutex<Session>,
     catalog_sync: Mutex<()>,
     home: PathBuf,
@@ -160,6 +173,20 @@ impl App {
             ClaudeProfile::recover(&self.root)?;
         }
         Ok(())
+    }
+    fn stop_codex(&self, session: &mut Session) -> Result<(), Failure> {
+        if let Some(active) = &session.codex {
+            active.profile.deactivate()?;
+            session.codex.take();
+        } else {
+            CodexProfile::recover(&self.root)?;
+        }
+        Ok(())
+    }
+
+    fn stop_integrations(&self, session: &mut Session) -> Result<(), Failure> {
+        let claude = self.stop_claude(session);
+        claude.and(self.stop_codex(session))
     }
 }
 
@@ -296,7 +323,7 @@ async fn connect(app: State<'_, App>, key: String, remember: bool) -> Result<Vie
     let secret = Arc::new(Zeroizing::new(key.trim().to_owned()));
     let mut session = app.session.lock().await;
     let mut connection = read_connection(&app, secret.clone()).await?;
-    app.stop_claude(&mut session)?;
+    app.stop_integrations(&mut session)?;
     let saved = if remember || session.stored_key {
         let result = tauri::async_runtime::spawn_blocking(move || {
             if remember {
@@ -319,6 +346,7 @@ async fn connect(app: State<'_, App>, key: String, remember: bool) -> Result<Vie
         let _ = fs::remove_file(app.models_file());
     }
     app.journal.clear();
+    app.usage.clear();
     let view = connection.view();
     session.connection = Some(connection);
     Ok(view)
@@ -327,9 +355,10 @@ async fn connect(app: State<'_, App>, key: String, remember: bool) -> Result<Vie
 #[tauri::command]
 async fn disconnect(app: State<'_, App>) -> Result<(), Failure> {
     let mut session = app.session.lock().await;
-    app.stop_claude(&mut session)?;
+    app.stop_integrations(&mut session)?;
     session.connection.take();
     app.journal.clear();
+    app.usage.clear();
     let _ = fs::remove_file(app.models_file());
     if !session.stored_key {
         return Ok(());
@@ -392,7 +421,7 @@ async fn sync_models(
             .as_ref()
             .is_some_and(|current| Arc::ptr_eq(&current.secret, &secret))
         {
-            app.stop_claude(&mut session)?;
+            app.stop_integrations(&mut session)?;
         }
         return Err(Failure::new("key_disabled", 403));
     }
@@ -481,20 +510,45 @@ async fn sync_models(
     }
     save_models(app, connection);
     let view = connection.view();
-    if let Some(active) = &mut session.claude {
-        let routes = catalog_routes(
-            &view.models,
-            view.key.group.as_deref(),
-            &active.preferred_group,
-            &view.verified,
-        );
-        if routes != active.bridge.models() || !active.picker_synced {
-            active.bridge.set_models(routes.clone());
-            active.picker_synced = false;
-            active.profile.update_models(&routes)?;
-            active.picker_synced = true;
+    let claude_update = (|| {
+        if let Some(active) = &mut session.claude {
+            let routes = catalog_routes(
+                &view.models,
+                view.key.group.as_deref(),
+                &active.preferred_group,
+                &view.verified,
+            );
+            if routes != active.bridge.models() || !active.picker_synced {
+                active.bridge.set_models(routes.clone());
+                active.picker_synced = false;
+                active.profile.update_models(&routes)?;
+                active.picker_synced = true;
+            }
         }
-    }
+        Ok(())
+    })();
+    let codex_update = (|| {
+        if let Some(active) = &mut session.codex {
+            let routes = catalog_routes(
+                &view.models,
+                view.key.group.as_deref(),
+                &active.preferred_group,
+                &view.verified,
+            );
+            if routes != active.bridge.models() || !active.picker_synced {
+                active.bridge.set_models(routes.clone());
+                active.picker_synced = false;
+                if routes.is_empty() {
+                    app.stop_codex(&mut session)?;
+                } else {
+                    active.profile.update_models(&routes)?;
+                    active.picker_synced = true;
+                }
+            }
+        }
+        Ok(())
+    })();
+    claude_update.and(codex_update)?;
     if let Some(error) = interrupted
         && view.verified.values().all(Vec::is_empty)
     {
@@ -599,6 +653,8 @@ async fn set_claude_enabled(
         connection.secret.clone(),
         app.journal.clone(),
         routes,
+        Client::Claude,
+        app.usage.clone(),
     )
     .await?;
     let profile = ClaudeProfile::activate(&app.root, &app.home, &app.config, &bridge, &selected)?;
@@ -619,6 +675,90 @@ async fn claude_enabled(app: State<'_, App>) -> Result<bool, Failure> {
         ClaudeProfile::recover(&app.root)?;
     }
     Ok(session.claude.is_some())
+}
+
+#[tauri::command]
+async fn set_codex_enabled(
+    app: State<'_, App>,
+    enabled: bool,
+    model: Option<String>,
+    group: Option<String>,
+) -> Result<bool, Failure> {
+    let mut session = app.session.lock().await;
+    if !enabled {
+        app.stop_codex(&mut session)?;
+        return Ok(false);
+    }
+    if session.codex.is_some() {
+        return Ok(true);
+    }
+    let connection = session.connection.as_ref().ok_or_else(disconnected)?;
+    if !connection.key.is_enabled {
+        return Err(Failure::new("key_disabled", 403));
+    }
+    let preferred_group = group.unwrap_or_default();
+    let routes = catalog_routes(
+        &connection.models,
+        connection.key.group.as_deref(),
+        &preferred_group,
+        &verified_models(&connection.checks),
+    );
+    let best = model
+        .as_deref()
+        .and_then(|model| routes.iter().find(|route| route.model.id == model))
+        .or_else(|| {
+            routes
+                .iter()
+                .find(|route| route.model.id == "openai/gpt-6.1-sol")
+        })
+        .or_else(|| routes.iter().find(|route| route.model.owned_by == "openai"))
+        .or_else(|| routes.first())
+        .ok_or_else(|| Failure::new("no_compatible_models", 422))?;
+    let selected = best.model.id.clone();
+    let bridge = Bridge::start(
+        app.army.clone(),
+        connection.secret.clone(),
+        app.journal.clone(),
+        routes,
+        Client::Codex,
+        app.usage.clone(),
+    )
+    .await?;
+    let profile = CodexProfile::activate(&app.root, &app.home, &bridge, &selected)?;
+    session.codex = Some(ActiveCodex {
+        profile,
+        bridge,
+        preferred_group,
+        picker_synced: true,
+    });
+    app.journal.record(&selected, "codex_started", None);
+    Ok(true)
+}
+
+#[tauri::command]
+async fn codex_enabled(app: State<'_, App>) -> Result<bool, Failure> {
+    let session = app.session.lock().await;
+    if session.codex.is_none() {
+        CodexProfile::recover(&app.root)?;
+    }
+    Ok(session.codex.is_some())
+}
+
+#[tauri::command]
+fn session_usage(app: State<'_, App>) -> Vec<usage::Row> {
+    app.usage.rows()
+}
+
+#[tauri::command]
+async fn claude_appearance(app: State<'_, App>) -> Result<Option<bool>, Failure> {
+    let _session = app.session.lock().await;
+    claude_profile::appearance(&app.home, &app.config)
+}
+
+#[tauri::command]
+async fn set_claude_appearance(app: State<'_, App>, new_look: Option<bool>) -> Result<(), Failure> {
+    let _session = app.session.lock().await;
+    claude_profile::set_appearance(&app.home, &app.config, new_look)
 }
 
 #[tauri::command]
@@ -667,6 +807,7 @@ pub fn run() {
                 session: Mutex::new(Session::default()),
                 catalog_sync: Mutex::new(()),
                 journal: Journal::default(),
+                usage: usage::Usage::default(),
                 home,
                 config,
                 root,
@@ -683,6 +824,11 @@ pub fn run() {
             inspect_ide,
             claude_enabled,
             set_claude_enabled,
+            codex_enabled,
+            set_codex_enabled,
+            claude_appearance,
+            set_claude_appearance,
+            session_usage,
             open_client,
             diagnostics,
             updater::check_update,
@@ -695,7 +841,7 @@ pub fn run() {
             if let tauri::RunEvent::Exit = event {
                 let app = handle.state::<App>();
                 if let Ok(mut session) = app.session.try_lock() {
-                    let _ = app.stop_claude(&mut session);
+                    let _ = app.stop_integrations(&mut session);
                 }
             }
         });

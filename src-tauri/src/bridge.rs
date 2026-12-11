@@ -18,8 +18,10 @@ use tokio::{net::TcpListener, sync::watch, task::JoinHandle};
 use zeroize::Zeroizing;
 
 use crate::{
-    army::{Army, Failure, Model, complete_message},
+    army::{Army, Failure, Model, complete_message, ensure_model},
     protocol::{Messages, stream_events},
+    responses,
+    usage::{Tokens, Usage},
 };
 
 pub type Secret = Arc<Zeroizing<String>>;
@@ -73,6 +75,7 @@ pub struct ModelRoute {
 
 #[derive(Clone)]
 struct BridgeState {
+    usage: Usage,
     army: Army,
     secret: Secret,
     journal: Journal,
@@ -90,12 +93,20 @@ pub struct Bridge {
     stop: watch::Sender<bool>,
 }
 
+#[derive(Clone, Copy)]
+pub enum Client {
+    Claude,
+    Codex,
+}
+
 impl Bridge {
     pub async fn start(
         army: Army,
         secret: Secret,
         journal: Journal,
         models: Vec<ModelRoute>,
+        client: Client,
+        usage: Usage,
     ) -> Result<Self, Failure> {
         let listener = TcpListener::bind("127.0.0.1:0")
             .await
@@ -112,6 +123,7 @@ impl Bridge {
         let (stop, stopped) = watch::channel(false);
         let (models, current_models) = watch::channel(models);
         let state = BridgeState {
+            usage,
             army,
             secret,
             journal,
@@ -121,12 +133,15 @@ impl Bridge {
             stopped,
         };
 
-        let router = Router::new()
-            .route("/v1/models", get(list_models))
-            .route("/v1/models/{*id}", get(find_model))
-            .route("/v1/messages", post(messages))
-            .layer(DefaultBodyLimit::max(12 * 1024 * 1024))
-            .with_state(state);
+        let router = match client {
+            Client::Claude => Router::new()
+                .route("/v1/models", get(list_models))
+                .route("/v1/models/{*id}", get(find_model))
+                .route("/v1/messages", post(messages)),
+            Client::Codex => Router::new().route("/v1/responses", post(respond)),
+        }
+        .layer(DefaultBodyLimit::max(12 * 1024 * 1024))
+        .with_state(state);
         let task = tokio::spawn(async move {
             let _ = axum::serve(listener, router).await;
         });
@@ -250,11 +265,12 @@ async fn messages(
     let mut stopped = state.stopped.clone();
     let result = tokio::select! {
         _ = stopped.wait_for(|stopped| *stopped) => Err(Failure::new("local_connection_closed", 503)),
-        result = forward(&state, &request, &group) => result,
+        result = complete_message(&state.army, &state.secret, &group, &request) => result,
     };
 
     match result {
-        Ok((message, id)) => {
+        Ok((message, id, tokens)) => {
+            state.usage.record("Claude Code", &request.model, tokens);
             state
                 .journal
                 .record(&request.model, "completed", id.clone());
@@ -278,12 +294,76 @@ async fn messages(
     }
 }
 
-async fn forward(
+async fn respond(
+    State(state): State<BridgeState>,
+    headers: HeaderMap,
+    body: Result<Json<Value>, JsonRejection>,
+) -> Response {
+    if !authorized(&headers, &state) {
+        return failure_response(Failure::new("invalid_local_token", 401));
+    }
+    let request = match body {
+        Ok(Json(request)) if request["model"].is_string() => request,
+        Err(error) if error.status() == StatusCode::PAYLOAD_TOO_LARGE => {
+            return failure_response(Failure::new("request_too_large", 413));
+        }
+        _ => return failure_response(Failure::new("invalid_request", 400)),
+    };
+    let model = request["model"].as_str().unwrap_or_default();
+    let group = state
+        .models
+        .borrow()
+        .iter()
+        .find(|route| route.model.id == model)
+        .map(|route| route.group.clone());
+    let Some(group) = group else {
+        return failure_response(Failure::new("model_unavailable", 404));
+    };
+    let mut stopped = state.stopped.clone();
+    let result = tokio::select! {
+        _ = stopped.wait_for(|stopped| *stopped) => Err(Failure::new("local_connection_closed", 503)),
+        result = forward_response(&state, &request, &group, model) => result,
+    };
+    match result {
+        Ok((reply, id)) => {
+            state.journal.record(model, "completed", id.clone());
+            let mut response = if request["stream"] == true {
+                let events = responses::events(&reply).into_iter().map(|(name, data)| {
+                    Ok::<_, Infallible>(Event::default().event(name).data(data.to_string()))
+                });
+                Sse::new(futures_util::stream::iter(events)).into_response()
+            } else {
+                Json(reply).into_response()
+            };
+            add_request_id(&mut response, id.as_deref());
+            response
+        }
+        Err(error) => {
+            state
+                .journal
+                .record(model, &error.code, error.request_id.clone());
+            failure_response(error)
+        }
+    }
+}
+
+async fn forward_response(
     state: &BridgeState,
-    request: &Messages,
+    request: &Value,
     group: &str,
+    model: &str,
 ) -> Result<(Value, Option<String>), Failure> {
-    complete_message(&state.army, &state.secret, group, request).await
+    let (body, names) = responses::to_chat(request, group)?;
+    let (reply, id) = state.army.complete(&state.secret, &body).await?;
+    ensure_model(&reply, model, id.clone())?;
+    state
+        .usage
+        .record("Codex", model, Tokens::from_upstream(&reply));
+    let response = responses::from_chat(&reply, &names).map_err(|error| Failure {
+        request_id: id.clone(),
+        ..error
+    })?;
+    Ok((response, id))
 }
 
 fn add_request_id(response: &mut Response, id: Option<&str>) {
@@ -305,12 +385,10 @@ fn failure_response(error: Failure) -> Response {
         _ => "api_error",
     };
     let message = match error.code.as_str() {
-        "invalid_local_token" => {
-            "Start a new Claude Code session after enabling Claude Code in API Army."
-        }
+        "invalid_local_token" => "Restart your client after enabling its integration in API Army.",
         "invalid_api_key" => "Reconnect with a valid API Army key.",
         "model_unavailable" => {
-            "This model is outside the current API Army catalog. Refresh the catalog and reopen Claude Code."
+            "This model is outside the current API Army catalog. Refresh the catalog and restart your client."
         }
         "tools_unsupported" | "unsupported_content" => {
             "The request uses a capability unavailable through the selected API Army model."
@@ -387,6 +465,8 @@ mod tests {
                     group: group.into(),
                 })
                 .collect(),
+            Client::Claude,
+            Usage::default(),
         )
         .await
         .unwrap();
