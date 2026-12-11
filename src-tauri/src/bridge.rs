@@ -18,8 +18,8 @@ use tokio::{net::TcpListener, sync::watch, task::JoinHandle};
 use zeroize::Zeroizing;
 
 use crate::{
-    army::{Army, Failure, Model, ensure_model},
-    protocol::{Messages, from_army, stream_events, to_army},
+    army::{Army, Failure, Model, complete_message},
+    protocol::{Messages, stream_events},
 };
 
 pub type Secret = Arc<Zeroizing<String>>;
@@ -69,7 +69,6 @@ impl Journal {
 pub struct ModelRoute {
     pub model: Model,
     pub group: String,
-    pub verified: bool,
 }
 
 #[derive(Clone)]
@@ -267,14 +266,7 @@ async fn forward(
     request: &Messages,
     group: &str,
 ) -> Result<(Value, Option<String>), Failure> {
-    let body = to_army(request, group)?;
-    let (reply, id) = state.army.complete(&state.secret, &body).await?;
-    ensure_model(&reply, &request.model, id.clone())?;
-    let message = from_army(&reply, request).map_err(|error| Failure {
-        request_id: id.clone(),
-        ..error
-    })?;
-    Ok((message, id))
+    complete_message(&state.army, &state.secret, group, request).await
 }
 
 fn add_request_id(response: &mut Response, id: Option<&str>) {
@@ -296,7 +288,9 @@ fn failure_response(error: Failure) -> Response {
         _ => "api_error",
     };
     let message = match error.code.as_str() {
-        "invalid_local_token" => "Reopen the managed session from API Army.",
+        "invalid_local_token" => {
+            "Start a new Claude Code session after enabling Claude Code in API Army."
+        }
         "invalid_api_key" => "Reconnect with a valid API Army key.",
         "model_unavailable" => {
             "This model is outside the current API Army catalog. Refresh the catalog and reopen Claude Code."
@@ -374,7 +368,6 @@ mod tests {
                         groups: vec![group.into()],
                     },
                     group: group.into(),
-                    verified: false,
                 })
                 .collect(),
         )

@@ -66,23 +66,6 @@ fn terminal_command(_: &Path, _: Option<&Path>) -> Result<Command, Failure> {
     Err(Failure::new("terminal_missing", 404))
 }
 
-pub fn launch(options: ide::Launch<'_>) -> Result<(), Failure> {
-    let executable = ide::resolve_executable(
-        options.executable.clone(),
-        || find(options.home),
-        "claude_missing",
-    )?;
-    let profile = options.root.join("claude-cli");
-    let mut command = terminal_command(
-        &executable,
-        options.workspace.as_deref().or(Some(options.home)),
-    )?;
-    ide::write_claude_settings(&options, &profile)?;
-    command.args(["--setting-sources", "user", "--permission-mode", "default"]);
-    ide::configure_session(&mut command, ide::session_variables(&options, &profile));
-    ide::spawn(command, "claude_launch_failed")
-}
-
 pub fn open_standard(options: ide::StandardLaunch<'_>) -> Result<(), Failure> {
     let executable =
         ide::resolve_executable(options.executable, || find(options.home), "claude_missing")?;

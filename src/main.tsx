@@ -1,18 +1,19 @@
 import { useEffect, useId, useMemo, useRef, useState, type FormEvent, type KeyboardEvent, type ReactNode } from "react";
 import { createRoot } from "react-dom/client";
-import { invoke } from "@tauri-apps/api/core";
+import { Channel, invoke } from "@tauri-apps/api/core";
 import { open as pickPath } from "@tauri-apps/plugin-dialog";
 import {
-  Activity, ArrowDown, ArrowRight, ArrowUpRight, Box, Check,
-  ChevronDown, CircleAlert, CircleHelp, CodeXml, Eye, EyeOff, FolderOpen, KeyRound,
+  Activity, ArrowDown, ArrowRight, Box, Check,
+  ChevronDown, CircleAlert, CodeXml, Eye, EyeOff, FolderOpen, KeyRound,
   Layers3, Link2, LoaderCircle, LockKeyhole, Monitor, Network, Plug, Radio, RefreshCw, Search,
-  ShieldCheck, Terminal, X,
+  ShieldCheck, Terminal,
 } from "lucide-react";
 import "@fontsource-variable/manrope";
 import { copy, failureCopy, type Copy } from "./copy";
 import { ModelGraph, type Model, type ModelSelection } from "./model-graph";
 import { UpdateActions, useAppUpdate } from "./app-update";
 import mark from "./mark.svg";
+import claudeIcon from "./providers/claude-64.png";
 import "./style.css";
 
 type KeyStatus = {
@@ -29,14 +30,16 @@ type KeyStatus = {
     resets_at: string | null;
   };
 };
-type View = { key: KeyStatus; models: Model[]; verified: Record<string, string[]>; remembered: boolean; storageWarning: boolean };
+type View = { key: KeyStatus; models: Model[]; verified: Record<string, string[]>; checkedAt: number; remembered: boolean; storageWarning: boolean };
 type Ide = { executable: string | null; claudeExecutable: string | null; extensionVersion: string | null; extensionSupported: boolean };
 type Harness = "antigravity" | "claude";
 type Failure = { code: string; status: number; retryAfter?: number; requestId?: string };
 type Diagnostic = { at: string; model: string; code: string; requestId: string | null };
 type Page = "models" | "integration" | "diagnostics";
-type Action = "restore" | "connect" | "refresh" | "test" | "open" | "stop" | "standard" | "disconnect" | "ide" | "log";
-type Phase = "ready" | "experimental" | "unchecked" | "imageOnly";
+type Action = "restore" | "connect" | "refresh" | "scan" | "toggle" | "open" | "disconnect" | "ide" | "log";
+type CheckProgress = { tested: number; total: number };
+
+const CHECK_MAX_AGE = 24 * 60 * 60 * 1000;
 
 function failure(value: unknown): Failure {
   if (typeof value === "object" && value && "code" in value && typeof value.code === "string") {
@@ -49,19 +52,21 @@ function message(code: string, fallback: string) {
   return failureCopy[code] ?? fallback;
 }
 
-function isText(model: Model) {
-  return model.output_modalities.includes("text");
-}
-
-function phase(view: View, model: Model, group: string): Phase {
-  if (!isText(model)) return "imageOnly";
-  if (!group || !view.verified[group]?.includes(model.id)) return "unchecked";
-  return model.owned_by === "anthropic" || model.id.startsWith("claude-") ? "ready" : "experimental";
-}
-
-function Badge({ state, t }: { state: Phase; t: Copy }) {
-  const Mark = state === "ready" ? Check : state === "experimental" ? CircleAlert : state === "imageOnly" ? Layers3 : CircleHelp;
-  return <span className={"badge " + state}><Mark size={13} aria-hidden="true" />{t[state]}</span>;
+function IntegrationSwitch({ name, icon, enabled, pending, disabled, onToggle }: {
+  name: string;
+  icon: string;
+  enabled: boolean;
+  pending: boolean;
+  disabled: boolean;
+  onToggle: () => void;
+}) {
+  return <button className="integration-switch" type="button" role="switch" aria-label={name}
+    aria-checked={enabled} aria-busy={pending} disabled={disabled} onClick={onToggle}>
+    <img src={icon} width={21} height={21} alt="" />
+    <span className="integration-name">{name}</span>
+    <span className="integration-state" aria-hidden="true">{pending ? copy.working : enabled ? copy.on : copy.off}</span>
+    <span className="switch-track" aria-hidden="true"><span /></span>
+  </button>;
 }
 
 function GroupSelect({ groups, value, disabled, fixed, t, onChange }: {
@@ -160,7 +165,8 @@ function App() {
   const [executable, setExecutable] = useState<string | null>(null);
   const [claudeExecutable, setClaudeExecutable] = useState<string | null>(null);
   const [workspace, setWorkspace] = useState<string | null>(null);
-  const [active, setActive] = useState<Harness | null>(null);
+  const [claudeEnabled, setClaudeEnabled] = useState(false);
+  const [checkProgress, setCheckProgress] = useState<CheckProgress | null>(null);
   const [usageRequested, setUsageRequested] = useState(false);
   const [entries, setEntries] = useState<Diagnostic[]>([]);
   const t = copy;
@@ -169,6 +175,7 @@ function App() {
 
   useEffect(() => {
     void invoke<Ide>("inspect_ide").then(setIde, () => undefined);
+    void invoke<boolean>("claude_enabled").then(setClaudeEnabled, (reason: unknown) => setError(failure(reason)));
     void invoke<View | null>("initialize").then((next) => {
       if (next) acceptConnection(next);
     }, (reason: unknown) => setError(failure(reason))).finally(() => setBusy(null));
@@ -184,19 +191,20 @@ function App() {
     setUsageRequested(false);
   }, [page, usageRequested]);
 
-  const groups = useMemo(() => [...new Set(view?.models.flatMap((model) => model.groups))]
-    .sort((first, second) => first.localeCompare(second, undefined, { numeric: true })), [view]);
+  const compatible = useMemo(() => view?.models
+    .filter((model) => model.output_modalities.includes("text"))
+    .map((model) => ({ ...model, groups: model.groups.filter((group) => view.verified[group]?.includes(model.id)) }))
+    .filter((model) => model.groups.length) ?? [], [view]);
+  const groups = useMemo(() => [...new Set(compatible.flatMap((model) => model.groups))]
+    .sort((first, second) => first.localeCompare(second, undefined, { numeric: true })), [compatible]);
   const numbers = useMemo(() => new Intl.NumberFormat("en"), []);
   const visible = useMemo(() => {
     const term = query.trim().toLowerCase();
-    return view?.models.filter((model) => (!group || model.groups.includes(group)) &&
-      (!term || model.id.toLowerCase().includes(term) || model.owned_by.toLowerCase().includes(term))) ?? [];
-  }, [view, group, query]);
-  const model = selected ? visible.find((item) => item.id === selected.id &&
-    (selected.group ? item.groups.includes(selected.group) : item.groups.length === 0)) : undefined;
+    return compatible.filter((model) => (!group || model.groups.includes(group)) &&
+      (!term || model.id.toLowerCase().includes(term) || model.owned_by.toLowerCase().includes(term)));
+  }, [compatible, group, query]);
+  const model = selected ? visible.find((item) => item.id === selected.id && item.groups.includes(selected.group)) : undefined;
   const modelGroup = model && selected?.group;
-  const state = view && model ? phase(view, model, modelGroup || "") : "unchecked";
-  const verified = state === "ready" || state === "experimental";
   const canLaunch = Boolean(ide?.extensionSupported && (ide?.executable || executable));
   const canLaunchClaude = Boolean(ide?.claudeExecutable || claudeExecutable);
   const launchDisabled = Boolean(busy) || updates.installing;
@@ -255,52 +263,69 @@ function App() {
       setKey("");
       setReveal(false);
       setPage("models");
-      setActive(null);
+      setClaudeEnabled(false);
     });
   }
 
   function disconnect() {
-    void run("disconnect", async () => {
-      try {
-        await invoke("disconnect");
-      } finally {
-        setView(null);
-        setActive(null);
-        setPage("models");
-      }
-    }, () => setNotice("disconnected"));
-  }
-
-  function test() {
-    if (!model || !modelGroup) return;
-    void run("test", () => invoke<View>("test_model", { group: modelGroup, model: model.id }), (next) => {
-      setView(next);
-      setNotice("success");
+    void run("disconnect", () => invoke("disconnect"), () => {
+      setView(null);
+      setClaudeEnabled(false);
+      setPage("models");
+      setNotice("disconnected");
     });
   }
 
-  function launch(harness: Harness) {
-    if (!model || !modelGroup) return;
+  async function checkModels() {
+    const progress = new Channel<CheckProgress>(setCheckProgress);
+    try {
+      const next = await invoke<View>("check_models", { progress });
+      setView(next);
+      setGroup(next.key.group ?? "");
+      setSelected(null);
+      return next;
+    } finally {
+      setCheckProgress(null);
+    }
+  }
+
+  function scanModels() {
+    void run("scan", checkModels, () => setNotice("scanComplete"));
+  }
+
+  function toggleClaude() {
+    if (!view) return;
+    void run("toggle", async () => {
+      if (!claudeEnabled && Date.now() - view.checkedAt * 1000 >= CHECK_MAX_AGE) {
+        await checkModels();
+      }
+      return invoke<boolean>("set_claude_enabled", {
+        enabled: !claudeEnabled,
+        group: modelGroup || null,
+        model: model?.id ?? null,
+      });
+    }, (enabled) => {
+      setClaudeEnabled(enabled);
+      setNotice(enabled ? "claudeOn" : "claudeOff");
+    });
+  }
+
+  function refreshCatalog() {
+    void run("refresh", async () => {
+      const next = await invoke<View>("refresh");
+      setClaudeEnabled(await invoke<boolean>("claude_enabled"));
+      return next;
+    }, (next) => {
+      setView(next);
+      setGroup(next.key.group ?? "");
+    });
+  }
+
+  function openClient(harness: Harness) {
     const path = harness === "claude" ? claudeExecutable : executable;
-    void run("open", () => invoke("open_ide", { harness, group: modelGroup, model: model.id, executable: path, workspace }), () => {
-      setActive(harness);
+    void run("open", () => invoke("open_client", { harness, executable: path, workspace }), () => {
       setNotice(harness === "claude" ? "cliOpened" : "opened");
     });
-  }
-
-  function stop() {
-    void run("stop", () => invoke("stop_ide"), () => { setActive(null); setNotice("stopped"); });
-  }
-
-  function openStandard(harness: Harness) {
-    const path = harness === "claude" ? claudeExecutable : executable;
-    void run("standard", async () => {
-      try {
-        await invoke("open_standard", { harness, executable: path, workspace });
-      } finally {
-        setActive(null);
-      }
-    }, () => setNotice(harness === "claude" ? "standardCliOpened" : "standardIdeOpened"));
   }
 
   function selectPath(target: Harness | "workspace") {
@@ -350,6 +375,8 @@ function App() {
         )}
       </nav>
       <div className="workbench-actions">
+        <IntegrationSwitch name={t.code} icon={claudeIcon} enabled={claudeEnabled} pending={busy === "toggle"}
+          disabled={!view || launchDisabled} onToggle={toggleClaude} />
         <span className={"connection " + (view ? "up" : "")} role="status">
           <span />{view ? t.live : busy === "restore" ? t.restoring : t.offline}
         </span>
@@ -358,12 +385,10 @@ function App() {
       <main className="content" id="content" tabIndex={-1}>
         {statusBanner()}
         {updates.available && page !== "integration" && <div className="update-bar"><UpdateActions state={updates} disabled={Boolean(busy)} /></div>}
-        {active && <div className="session-bar">
-          <span><Terminal size={16} aria-hidden="true" />{active === "claude" ? t.cliSession : t.ideSession}</span>
-          <div className="session-actions">
-            <button type="button" className="secondary disconnect" disabled={launchDisabled} onClick={stop}><X size={15} aria-hidden="true" />{t.stop}</button>
-            <button type="button" className="secondary" disabled={launchDisabled} onClick={() => openStandard(active)}>{t.restoreStandard}</button>
-          </div>
+        {checkProgress && <div className="check-progress" role="status">
+          <Activity size={18} aria-hidden="true" />
+          <span>{t.checking} <bdi>{numbers.format(checkProgress.tested)} / {numbers.format(checkProgress.total)}</bdi></span>
+          <progress aria-label={t.checking} value={checkProgress.tested} max={Math.max(checkProgress.total, 1)} />
         </div>}
         {page === "models" && !view && <div className="onboarding">
           <section className="connect">
@@ -406,9 +431,9 @@ function App() {
             <div className="workspace-tools">
               <dl className="workspace-counts">
                 <div><dt>{t.groupCount}</dt><dd>{numbers.format(groups.length)}</dd></div>
-                <div><dt>{t.models}</dt><dd>{numbers.format(view.models.length)}</dd></div>
+                <div><dt>{t.models}</dt><dd>{numbers.format(compatible.length)}</dd></div>
               </dl>
-              <button type="button" className="secondary compact" onClick={() => void run("refresh", () => invoke<View>("refresh"), setView)} disabled={Boolean(busy)}>
+              <button type="button" className="secondary compact" onClick={refreshCatalog} disabled={Boolean(busy)}>
                 <RefreshCw size={16} className={busy === "refresh" ? "spin" : ""} aria-hidden="true" />{t.refresh}
               </button>
             </div>
@@ -420,33 +445,26 @@ function App() {
                 <div className="search"><Search size={18} aria-hidden="true" /><input value={query} onChange={(event) => setQuery(event.currentTarget.value)} placeholder={t.search} aria-label={t.search} dir="auto" /></div>
                 <GroupSelect groups={groups} value={group} fixed={Boolean(view.key.group)} disabled={Boolean(busy)} t={t} onChange={filterGroup} />
               </div>
-              {(group || query.trim()) && <p className="result-count" role="status">{t.filteredCount} <bdi dir="ltr">{numbers.format(visible.length)} / {numbers.format(view.models.length)}</bdi></p>}
+              {(group || query.trim()) && <p className="result-count" role="status">{t.filteredCount} <bdi dir="ltr">{numbers.format(visible.length)} / {numbers.format(compatible.length)}</bdi></p>}
               {visible.length ? <ModelGraph models={visible} groupFilter={group} selection={selected} searching={Boolean(query.trim())}
                 disabled={Boolean(busy)} t={t} numbers={numbers} onSelect={chooseModel} />
-                : <div className="empty"><Search size={24} aria-hidden="true" /><strong>{t.noModels}</strong><p>{view.models.length ? t.searchHint : t.emptyModels}</p></div>}
+                : <div className="empty">
+                  <Search size={24} aria-hidden="true" />
+                  <strong>{compatible.length ? t.noModels : t.noCompatible}</strong>
+                  <p>{compatible.length ? t.searchHint : view.checkedAt ? t.noCompatibleHint : t.checkHint}</p>
+                  {!compatible.length && <button className="secondary" type="button" onClick={scanModels} disabled={launchDisabled || claudeEnabled}>
+                    <Activity size={16} aria-hidden="true" />{t.checkModels}
+                  </button>}
+                </div>}
             </section>
             {model && <section className="selection highlight" aria-label={t.selection}>
               <div className="selection-header"><CodeXml size={17} aria-hidden="true" /><h2>{t.selection}</h2></div>
-                <div className="selected-name"><bdi>{model.id}</bdi></div>
-                <div className="selection-meta">
-                  <Badge state={state} t={t} />
-                  {modelGroup && <span className="selection-group"><Layers3 size={14} aria-hidden="true" /><bdi>{modelGroup}</bdi></span>}
-                </div>
-                <p className="hint">{!isText(model) ? t.imageOnlyDescription : !modelGroup ? t.groupNeeded
-                  : state === "experimental" ? t.experimentalDescription : verified ? t.verifiedDescription : t.untestedDescription}</p>
-                {modelGroup && isText(model) && <div className="selection-actions">
-                  {canLaunchClaude && <button className="primary" type="button" disabled={launchDisabled} onClick={() => launch("claude")}>
-                    <Terminal size={17} aria-hidden="true" />{t.openCli}
-                  </button>}
-                  {canLaunch && <button className={canLaunchClaude ? "secondary" : "primary"} type="button" disabled={launchDisabled} onClick={() => launch("antigravity")}>
-                    <ArrowUpRight size={17} aria-hidden="true" />{t.open}
-                  </button>}
-                  {!canLaunch && !canLaunchClaude && <button className="primary" type="button" disabled={launchDisabled} onClick={() => go("integration")}>{t.setup}</button>}
-                  <button className="secondary" type="button" disabled={launchDisabled} onClick={test}>
-                    {busy === "test" ? <LoaderCircle size={17} className="spin" /> : <Activity size={17} aria-hidden="true" />}
-                    {busy === "test" ? t.testing : verified ? t.retest : t.test}
-                  </button>
-                </div>}
+              <div className="selected-name"><bdi>{model.id}</bdi></div>
+              <div className="selection-meta">
+                <span className="badge ready"><Check size={13} aria-hidden="true" />{t.ready}</span>
+                {modelGroup && <span className="selection-group"><Layers3 size={14} aria-hidden="true" /><bdi>{modelGroup}</bdi></span>}
+              </div>
+              <p className="hint">{claudeEnabled ? t.changeModel : t.defaultOnEnable}</p>
             </section>}
           </div>
         </>}
@@ -458,13 +476,13 @@ function App() {
               description={claudeExecutable || ide?.claudeExecutable ? <code dir="ltr">{claudeExecutable || ide?.claudeExecutable}</code> : t.cliMissing}>
               {claudeExecutable && <button type="button" className="text-button" onClick={() => setClaudeExecutable(null)}>{t.automatic}</button>}
               <button type="button" className="secondary" disabled={launchDisabled} onClick={() => selectPath("claude")}>{t.find}</button>
-              <button type="button" className="secondary" disabled={launchDisabled || !canLaunchClaude} onClick={() => openStandard("claude")}>{t.standardCli}</button>
+              <button type="button" className="secondary" disabled={launchDisabled || !canLaunchClaude} onClick={() => openClient("claude")}>{t.openCli}</button>
             </Setting>
             <Setting icon={<Monitor size={20} />} title={t.editor}
               description={executable || ide?.executable ? <code dir="ltr">{executable || ide?.executable}</code> : t.missing}>
               {executable && <button type="button" className="text-button" onClick={() => setExecutable(null)}>{t.automatic}</button>}
               <button type="button" className="secondary" disabled={launchDisabled} onClick={() => selectPath("antigravity")}>{t.find}</button>
-              <button type="button" className="secondary" disabled={launchDisabled || !(executable || ide?.executable)} onClick={() => openStandard("antigravity")}>{t.standardIde}</button>
+              <button type="button" className="secondary" disabled={launchDisabled || !canLaunch} onClick={() => openClient("antigravity")}>{t.open}</button>
             </Setting>
             <Setting icon={<Terminal size={20} />} title={t.extension}
               description={ide?.extensionSupported ? <code dir="ltr">{ide.extensionVersion}</code> : ide?.extensionVersion ? t.extensionOld : t.extensionMissing}>
@@ -476,6 +494,11 @@ function App() {
               <button type="button" className="secondary" disabled={Boolean(busy)} onClick={() => selectPath("workspace")}>{t.folder}</button>
             </Setting>
           </div>
+          {view && <div className="settings-list update-setting">
+            <Setting icon={<Activity size={20} />} title={t.modelCheck} description={claudeEnabled ? t.turnOffToCheck : t.checkHint}>
+              <button type="button" className="secondary" disabled={launchDisabled || claudeEnabled} onClick={scanModels}>{t.checkModels}</button>
+            </Setting>
+          </div>}
           <div className="settings-list update-setting">
             <Setting icon={<RefreshCw size={20} />} title={t.updates} description={t.updatesDescription}>
               <UpdateActions state={updates} disabled={Boolean(busy)} settings />

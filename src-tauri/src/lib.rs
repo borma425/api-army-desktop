@@ -1,6 +1,7 @@
 mod army;
 mod bridge;
 mod claude;
+mod claude_profile;
 mod ide;
 mod protocol;
 mod updater;
@@ -13,12 +14,14 @@ use std::{
     time::Duration,
 };
 
-use army::{Army, Failure, KeyStatus, Model, valid_key, verify_model};
+use army::{Army, Failure, KeyStatus, Model, ProbePace, valid_key, verify_model};
 use bridge::{Bridge, Diagnostic, Journal, ModelRoute, Secret};
-use ide::{IdeStatus, Launch, StandardLaunch};
+use claude_profile::ClaudeProfile;
+use futures_util::{StreamExt, stream};
+use ide::{IdeStatus, StandardLaunch};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use tauri::{Manager, State};
+use tauri::{Manager, State, ipc::Channel};
 use tokio::sync::Mutex;
 use zeroize::Zeroizing;
 
@@ -30,6 +33,8 @@ type Verified = BTreeMap<String, Vec<String>>;
 #[derive(Default, Deserialize, Serialize)]
 struct RememberedModels {
     fingerprint: String,
+    #[serde(default)]
+    checked_at: i64,
     verified: Verified,
 }
 
@@ -38,6 +43,7 @@ struct Connection {
     key: KeyStatus,
     models: Vec<Model>,
     verified: Verified,
+    checked_at: i64,
     remembered: bool,
     storage_warning: bool,
 }
@@ -48,20 +54,10 @@ impl Connection {
             key: self.key.clone(),
             models: self.models.clone(),
             verified: self.verified.clone(),
+            checked_at: self.checked_at,
             remembered: self.remembered,
             storage_warning: self.storage_warning,
         }
-    }
-
-    fn accepts_group(&self, group: &str) -> bool {
-        self.key
-            .group
-            .as_deref()
-            .is_none_or(|current| current == group)
-            && self
-                .models
-                .iter()
-                .any(|model| model.groups.iter().any(|entry| entry == group))
     }
 }
 
@@ -71,6 +67,7 @@ struct View {
     key: KeyStatus,
     models: Vec<Model>,
     verified: Verified,
+    checked_at: i64,
     remembered: bool,
     storage_warning: bool,
 }
@@ -78,8 +75,13 @@ struct View {
 #[derive(Default)]
 struct Session {
     connection: Option<Connection>,
-    bridge: Option<Bridge>,
+    claude: Option<ActiveClaude>,
     stored_key: bool,
+}
+
+struct ActiveClaude {
+    profile: ClaudeProfile,
+    _bridge: Bridge,
 }
 
 #[derive(Clone, Copy, Deserialize)]
@@ -94,18 +96,23 @@ struct App {
     journal: Journal,
     session: Mutex<Session>,
     home: PathBuf,
+    config: PathBuf,
     root: PathBuf,
 }
 
 impl App {
     fn models_file(&self) -> PathBuf {
-        self.root.join("verified-models.json")
+        self.root.join("claude-model-checks.json")
     }
 
-    fn stop_bridge(&self, session: &mut Session) {
-        if session.bridge.take().is_some() {
-            ide::clear_profile_token(&self.root);
+    fn stop_claude(&self, session: &mut Session) -> Result<(), Failure> {
+        if let Some(active) = &session.claude {
+            active.profile.deactivate()?;
+            session.claude.take();
+        } else {
+            ClaudeProfile::recover(&self.root)?;
         }
+        Ok(())
     }
 }
 
@@ -113,13 +120,32 @@ fn fingerprint(secret: &str) -> String {
     format!("{:x}", Sha256::digest(secret.as_bytes()))
 }
 
-fn get_saved_models(path: &Path, secret: &str) -> Verified {
+const COMPATIBILITY_MAX_AGE: i64 = 24 * 60 * 60;
+
+fn get_saved_models(path: &Path, secret: &str) -> RememberedModels {
     fs::read(path)
         .ok()
         .and_then(|bytes| serde_json::from_slice::<RememberedModels>(&bytes).ok())
-        .filter(|saved| saved.fingerprint == fingerprint(secret))
-        .map(|saved| saved.verified)
+        .filter(|saved| {
+            let age = chrono::Utc::now()
+                .timestamp()
+                .saturating_sub(saved.checked_at);
+            saved.fingerprint == fingerprint(secret) && (0..COMPATIBILITY_MAX_AGE).contains(&age)
+        })
         .unwrap_or_default()
+}
+
+fn save_models(app: &App, connection: &Connection) {
+    if connection.remembered {
+        let saved = RememberedModels {
+            fingerprint: fingerprint(&connection.secret),
+            checked_at: connection.checked_at,
+            verified: connection.verified.clone(),
+        };
+        if let Ok(value) = serde_json::to_value(saved) {
+            let _ = ide::write_json(&app.models_file(), &value);
+        }
+    }
 }
 
 fn entry() -> keyring::Result<keyring::Entry> {
@@ -143,8 +169,10 @@ async fn read_connection(app: &App, secret: Secret) -> Result<Connection, Failur
         return Err(Failure::new("key_disabled", 403));
     }
     let models = app.army.models(&secret).await?;
+    let saved = get_saved_models(&app.models_file(), &secret);
     Ok(Connection {
-        verified: get_saved_models(&app.models_file(), &secret),
+        verified: saved.verified,
+        checked_at: saved.checked_at,
         secret,
         key,
         models,
@@ -181,6 +209,7 @@ async fn connect(app: State<'_, App>, key: String, remember: bool) -> Result<Vie
     let secret = Arc::new(Zeroizing::new(key.trim().to_owned()));
     let mut session = app.session.lock().await;
     let mut connection = read_connection(&app, secret.clone()).await?;
+    app.stop_claude(&mut session)?;
     let saved = if remember || session.stored_key {
         let result = tauri::async_runtime::spawn_blocking(move || {
             if remember {
@@ -202,7 +231,6 @@ async fn connect(app: State<'_, App>, key: String, remember: bool) -> Result<Vie
     if !connection.remembered {
         let _ = fs::remove_file(app.models_file());
     }
-    app.stop_bridge(&mut session);
     app.journal.clear();
     let view = connection.view();
     session.connection = Some(connection);
@@ -217,6 +245,17 @@ async fn refresh(app: State<'_, App>) -> Result<View, Failure> {
         app.army.key(&connection.secret),
         app.army.models(&connection.secret)
     )?;
+    let routes_changed =
+        connection.models != models || !key.is_enabled || key.group != connection.key.group;
+    if routes_changed && session.claude.is_some() {
+        app.stop_claude(&mut session)?;
+    }
+    let connection = session.connection.as_mut().ok_or_else(disconnected)?;
+    if routes_changed {
+        connection.verified.clear();
+        connection.checked_at = 0;
+        save_models(&app, connection);
+    }
     connection.key = key;
     connection.models = models;
     Ok(connection.view())
@@ -225,7 +264,7 @@ async fn refresh(app: State<'_, App>) -> Result<View, Failure> {
 #[tauri::command]
 async fn disconnect(app: State<'_, App>) -> Result<(), Failure> {
     let mut session = app.session.lock().await;
-    app.stop_bridge(&mut session);
+    app.stop_claude(&mut session)?;
     session.connection.take();
     app.journal.clear();
     let _ = fs::remove_file(app.models_file());
@@ -242,55 +281,103 @@ async fn disconnect(app: State<'_, App>) -> Result<(), Failure> {
     }
 }
 
-#[tauri::command]
-async fn test_model(app: State<'_, App>, group: String, model: String) -> Result<View, Failure> {
-    let mut session = app.session.lock().await;
-    let connection = session.connection.as_mut().ok_or_else(disconnected)?;
-    validate_selection(connection, &group, &model)?;
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct CheckProgress {
+    tested: usize,
+    total: usize,
+}
 
-    match verify_model(&app.army, &connection.secret, &group, &model).await {
-        Ok(id) => {
-            app.journal.record(&model, "verified", id);
-            let verified = connection.verified.entry(group).or_default();
-            if !verified.contains(&model) {
-                verified.push(model);
+#[tauri::command]
+async fn check_models(
+    app: State<'_, App>,
+    progress: Channel<CheckProgress>,
+) -> Result<View, Failure> {
+    let mut session = app.session.lock().await;
+    if session.claude.is_some() {
+        return Err(Failure::new("stop_claude_to_check", 409));
+    }
+    let connection = session.connection.as_mut().ok_or_else(disconnected)?;
+    if !connection.key.is_enabled {
+        return Err(Failure::new("key_disabled", 403));
+    }
+    let candidates: Vec<_> = connection
+        .models
+        .iter()
+        .filter(|model| model.is_text())
+        .flat_map(|model| {
+            model
+                .groups
+                .iter()
+                .filter(|group| {
+                    connection
+                        .key
+                        .group
+                        .as_deref()
+                        .is_none_or(|scope| scope == group.as_str())
+                })
+                .map(|group| (group.clone(), model.id.clone()))
+        })
+        .collect();
+    let concurrency = connection
+        .key
+        .limits
+        .concurrent_requests
+        .unwrap_or(3)
+        .clamp(1, 3) as usize;
+    let rpm = connection.key.limits.requests_per_minute;
+    let secret = connection.secret.clone();
+
+    let total = candidates.len();
+    let _ = progress.send(CheckProgress { tested: 0, total });
+    let pace = Arc::new(ProbePace::new(rpm));
+    let requests = stream::iter(candidates)
+        .map(|(group, model)| {
+            let army = app.army.clone();
+            let secret = secret.clone();
+            let pace = pace.clone();
+            async move {
+                let result = verify_model(&army, &secret, &group, &model, &pace).await;
+                (group, model, result)
             }
-            if connection.remembered {
-                let saved = RememberedModels {
-                    fingerprint: fingerprint(&connection.secret),
-                    verified: connection.verified.clone(),
-                };
-                if let Ok(value) = serde_json::to_value(saved) {
-                    let _ = ide::write_json(&app.models_file(), &value);
+        })
+        .buffer_unordered(concurrency);
+    futures_util::pin_mut!(requests);
+    let mut verified = Verified::new();
+    let mut tested = 0;
+    let mut interrupted = None;
+    while let Some((group, model, result)) = requests.next().await {
+        match result {
+            Ok(id) => {
+                app.journal.record(&model, "verified", id);
+                verified.entry(group).or_default().push(model);
+            }
+            Err(error) => {
+                app.journal
+                    .record(&model, &error.code, error.request_id.clone());
+                if matches!(error.status, 401 | 402 | 429) {
+                    interrupted = Some(error);
+                    break;
                 }
             }
-            if let Ok(key) = app.army.key(&connection.secret).await {
-                connection.key = key;
-            }
-            Ok(connection.view())
         }
-        Err(error) => {
-            app.journal
-                .record(&model, &error.code, error.request_id.clone());
-            Err(error)
-        }
+        tested += 1;
+        let _ = progress.send(CheckProgress { tested, total });
     }
+
+    if verified.is_empty()
+        && let Some(error) = interrupted
+    {
+        return Err(error);
+    }
+    connection.verified = verified;
+    connection.checked_at = chrono::Utc::now().timestamp();
+    save_models(&app, connection);
+    Ok(connection.view())
 }
 
 fn disconnected() -> Failure {
     Failure::new("not_connected", 401)
-}
-
-fn validate_selection(connection: &Connection, group: &str, model: &str) -> Result<(), Failure> {
-    if !connection.accepts_group(group) {
-        return Err(Failure::new("group_unavailable", 404));
-    }
-    if !connection.models.iter().any(|entry| {
-        entry.id == model && entry.is_text() && entry.groups.iter().any(|entry| entry == group)
-    }) {
-        return Err(Failure::new("model_unavailable", 404));
-    }
-    Ok(())
 }
 
 fn catalog_routes(
@@ -303,7 +390,12 @@ fn catalog_routes(
         .iter()
         .filter(|model| model.is_text())
         .filter_map(|model| {
-            let eligible = |group: &&String| key_group.is_none_or(|scope| scope == group.as_str());
+            let eligible = |group: &&String| {
+                key_group.is_none_or(|scope| scope == group.as_str())
+                    && verified
+                        .get(*group)
+                        .is_some_and(|models| models.contains(&model.id))
+            };
             let group = model
                 .groups
                 .iter()
@@ -311,9 +403,6 @@ fn catalog_routes(
                 .find(|group| group.as_str() == preferred_group)
                 .or_else(|| model.groups.iter().filter(eligible).min())?;
             Some(ModelRoute {
-                verified: verified
-                    .get(group)
-                    .is_some_and(|models| models.contains(&model.id)),
                 model: model.clone(),
                 group: group.clone(),
             })
@@ -330,87 +419,80 @@ async fn inspect_ide(app: State<'_, App>) -> Result<IdeStatus, Failure> {
 }
 
 #[tauri::command]
-async fn open_ide(
+async fn set_claude_enabled(
     app: State<'_, App>,
-    harness: Harness,
-    group: String,
-    model: String,
-    executable: Option<PathBuf>,
-    workspace: Option<PathBuf>,
-) -> Result<(), Failure> {
+    enabled: bool,
+    model: Option<String>,
+    group: Option<String>,
+) -> Result<bool, Failure> {
     let mut session = app.session.lock().await;
+    if !enabled {
+        app.stop_claude(&mut session)?;
+        return Ok(false);
+    }
+    if session.claude.is_some() {
+        return Ok(true);
+    }
     let connection = session.connection.as_ref().ok_or_else(disconnected)?;
-    validate_selection(connection, &group, &model)?;
-    let models = catalog_routes(
+    if !connection.key.is_enabled {
+        return Err(Failure::new("key_disabled", 403));
+    }
+    if !(0..COMPATIBILITY_MAX_AGE).contains(
+        &chrono::Utc::now()
+            .timestamp()
+            .saturating_sub(connection.checked_at),
+    ) {
+        return Err(Failure::new("check_models_again", 409));
+    }
+    let routes = catalog_routes(
         &connection.models,
         connection.key.group.as_deref(),
-        &group,
+        group.as_deref().unwrap_or_default(),
         &connection.verified,
     );
-    let next = if session
-        .bridge
-        .as_ref()
-        .is_some_and(|bridge| bridge.models == models)
-    {
-        None
-    } else {
-        Some(
-            Bridge::start(
-                app.army.clone(),
-                connection.secret.clone(),
-                app.journal.clone(),
-                models.clone(),
-            )
-            .await?,
-        )
-    };
-    let bridge = next
-        .as_ref()
-        .or(session.bridge.as_ref())
-        .ok_or_else(|| Failure::new("local_connection_failed", 503))?;
-    let url = bridge.url.clone();
-    let token = bridge.token.clone();
-    let home = app.home.clone();
-    let root = app.root.clone();
-    let selected = model.clone();
-    tauri::async_runtime::spawn_blocking(move || {
-        let options = Launch {
-            home: &home,
-            root: &root,
-            executable,
-            workspace,
-            url: &url,
-            token: &token,
-            selected: &selected,
-            models: &models,
-        };
-        ide::validate_workspace(options.workspace.as_deref())?;
-        match harness {
-            Harness::Antigravity => ide::launch(options),
-            Harness::Claude => claude::launch(options),
-        }
-    })
-    .await
-    .map_err(|_| Failure::new("ide_launch_failed", 500))??;
-
-    if let Some(bridge) = next {
-        session.bridge.replace(bridge);
-    }
-    app.journal.record(&model, "session_started", None);
-    Ok(())
+    let best = model
+        .as_deref()
+        .and_then(|model| routes.iter().find(|route| route.model.id == model))
+        .or_else(|| {
+            routes
+                .iter()
+                .find(|route| route.model.owned_by == "anthropic")
+        })
+        .or_else(|| routes.first())
+        .ok_or_else(|| Failure::new("no_compatible_models", 422))?;
+    let selected = best.model.id.clone();
+    let bridge = Bridge::start(
+        app.army.clone(),
+        connection.secret.clone(),
+        app.journal.clone(),
+        routes,
+    )
+    .await?;
+    let profile = ClaudeProfile::activate(&app.root, &app.home, &app.config, &bridge, &selected)?;
+    session.claude = Some(ActiveClaude {
+        profile,
+        _bridge: bridge,
+    });
+    app.journal.record(&selected, "session_started", None);
+    Ok(true)
 }
 
 #[tauri::command]
-async fn open_standard(
+async fn claude_enabled(app: State<'_, App>) -> Result<bool, Failure> {
+    let session = app.session.lock().await;
+    if session.claude.is_none() {
+        ClaudeProfile::recover(&app.root)?;
+    }
+    Ok(session.claude.is_some())
+}
+
+#[tauri::command]
+async fn open_client(
     app: State<'_, App>,
     harness: Harness,
     executable: Option<PathBuf>,
     workspace: Option<PathBuf>,
 ) -> Result<(), Failure> {
-    {
-        let mut session = app.session.lock().await;
-        app.stop_bridge(&mut session);
-    }
     let home = app.home.clone();
     tauri::async_runtime::spawn_blocking(move || {
         ide::validate_workspace(workspace.as_deref())?;
@@ -429,13 +511,6 @@ async fn open_standard(
 }
 
 #[tauri::command]
-async fn stop_ide(app: State<'_, App>) -> Result<(), Failure> {
-    let mut session = app.session.lock().await;
-    app.stop_bridge(&mut session);
-    Ok(())
-}
-
-#[tauri::command]
 fn diagnostics(app: State<'_, App>) -> Vec<Diagnostic> {
     app.journal.read()
 }
@@ -447,12 +522,17 @@ pub fn run() {
         .setup(|app| {
             let home = app.path().home_dir()?;
             let root = app.path().app_data_dir()?;
+            #[cfg(target_os = "macos")]
+            let config = home.join("Library/Application Support");
+            #[cfg(not(target_os = "macos"))]
+            let config = app.path().config_dir()?;
             ide::clear_profile_token(&root);
             app.manage(App {
                 army: Army::new()?,
                 session: Mutex::new(Session::default()),
                 journal: Journal::default(),
                 home,
+                config,
                 root,
             });
             app.manage(updater::Updates::default());
@@ -463,11 +543,11 @@ pub fn run() {
             connect,
             refresh,
             disconnect,
-            test_model,
+            check_models,
             inspect_ide,
-            open_ide,
-            open_standard,
-            stop_ide,
+            claude_enabled,
+            set_claude_enabled,
+            open_client,
             diagnostics,
             updater::check_update,
             updater::apply_update,
@@ -478,7 +558,9 @@ pub fn run() {
         .run(|handle, event| {
             if let tauri::RunEvent::Exit = event {
                 let app = handle.state::<App>();
-                ide::clear_profile_token(&app.root);
+                if let Ok(mut session) = app.session.try_lock() {
+                    let _ = app.stop_claude(&mut session);
+                }
             }
         });
 }
@@ -488,29 +570,24 @@ mod tests {
     use super::*;
 
     #[test]
-    fn catalog_routes_include_every_text_provider_and_respect_key_scope() {
+    fn catalog_routes_offer_only_verified_pairs_and_respect_key_scope() {
         let catalog: Vec<Model> = serde_json::from_value(serde_json::json!([
             {"id":"anthropic/claude", "owned_by":"anthropic", "output_modalities":["text"], "groups":["group-3"]},
             {"id":"openai/gpt", "owned_by":"openai", "output_modalities":["text"], "groups":["group-2","group-1"]},
+            {"id":"openai/unchecked", "owned_by":"openai", "output_modalities":["text"], "groups":["group-1"]},
             {"id":"openai/image", "owned_by":"openai", "output_modalities":["image"], "groups":["group-1"]}
         ])).unwrap();
-        let verified = Verified::from([("group-3".into(), vec!["anthropic/claude".into()])]);
+        let verified = Verified::from([
+            ("group-3".into(), vec!["anthropic/claude".into()]),
+            ("group-2".into(), vec!["openai/gpt".into()]),
+            ("group-1".into(), vec!["openai/image".into()]),
+        ]);
 
-        let routes = catalog_routes(&catalog, None, "group-3", &verified);
+        let routes = catalog_routes(&catalog, None, "group-1", &verified);
         assert_eq!(routes.len(), 2);
         assert_eq!(routes[0].model.id, "anthropic/claude");
-        assert_eq!(routes[0].group, "group-3");
-        assert!(routes[0].verified);
         assert_eq!(routes[1].model.id, "openai/gpt");
-        assert_eq!(routes[1].group, "group-1");
-        assert!(!routes[1].verified);
-
-        let routes = catalog_routes(&catalog, None, "group-2", &verified);
         assert_eq!(routes[1].group, "group-2");
-
-        let routes = catalog_routes(&catalog, Some("group-2"), "group-2", &verified);
-        assert_eq!(routes.len(), 1);
-        assert_eq!(routes[0].model.id, "openai/gpt");
-        assert_eq!(routes[0].group, "group-2");
+        assert!(catalog_routes(&catalog, Some("group-1"), "group-1", &verified).is_empty());
     }
 }

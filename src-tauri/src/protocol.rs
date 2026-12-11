@@ -151,7 +151,7 @@ fn append_message(output: &mut Vec<Value>, message: &InputMessage) -> Result<(),
 }
 
 pub fn to_army(request: &Messages, group: &str) -> Result<Value, Failure> {
-    if request.max_tokens == 0 || !request.output_config["format"].is_null() {
+    if request.max_tokens == 0 {
         return Err(unsupported());
     }
     let mut messages = Vec::new();
@@ -172,6 +172,22 @@ pub fn to_army(request: &Messages, group: &str) -> Result<Value, Failure> {
         "max_tokens": request.max_tokens.clamp(16, 32768),
         "stream": false
     });
+    if let Some(format) = request
+        .output_config
+        .get("format")
+        .filter(|format| !format.is_null())
+    {
+        let schema = format.get("schema").filter(|schema| schema.is_object());
+        match (format["type"].as_str(), schema) {
+            (Some("json_schema"), Some(schema)) => {
+                output["response_format"] = json!({
+                    "type":"json_schema",
+                    "json_schema":{"name":"claude_result", "schema":schema, "strict":true}
+                });
+            }
+            _ => return Err(unsupported()),
+        }
+    }
     if let Some(temperature) = request.temperature {
         output["temperature"] = json!(temperature);
     }
@@ -361,6 +377,28 @@ pub fn stream_events(message: &Value) -> Vec<(&'static str, Value)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn maps_claude_json_schema_output_to_the_army_contract() {
+        let schema = json!({
+            "type":"object", "properties":{"result":{"type":"string"}},
+            "required":["result"], "additionalProperties":false
+        });
+        let request: Messages = serde_json::from_value(json!({
+            "model":"openai/test", "max_tokens":128,
+            "messages":[{"role":"user","content":"Return the result."}],
+            "output_config":{"format":{"type":"json_schema","schema":schema}}
+        }))
+        .unwrap();
+        let body = to_army(&request, "group-1").unwrap();
+        assert_eq!(
+            body["response_format"],
+            json!({
+                "type":"json_schema",
+                "json_schema":{"name":"claude_result","schema":schema,"strict":true}
+            })
+        );
+    }
 
     #[test]
     fn keeps_model_and_group_with_tool_round_trip() {

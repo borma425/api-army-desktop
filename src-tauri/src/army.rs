@@ -245,75 +245,135 @@ pub fn valid_key(key: &str) -> bool {
     })
 }
 
+pub async fn complete_message(
+    army: &Army,
+    secret: &str,
+    group: &str,
+    request: &crate::protocol::Messages,
+) -> Result<(Value, Option<String>), Failure> {
+    let body = crate::protocol::to_army(request, group)?;
+    let (reply, id) = army.complete(secret, &body).await?;
+    ensure_model(&reply, &request.model, id.clone())?;
+    let message = crate::protocol::from_army(&reply, request).map_err(|error| Failure {
+        request_id: id.clone(),
+        ..error
+    })?;
+    Ok((message, id))
+}
+
+pub struct ProbePace {
+    interval: Duration,
+    next: tokio::sync::Mutex<tokio::time::Instant>,
+}
+
+impl ProbePace {
+    pub fn new(requests_per_minute: Option<u64>) -> Self {
+        let interval = requests_per_minute
+            .filter(|limit| *limit != 0)
+            .map(|limit| Duration::from_millis(60_100_u64.div_ceil(limit)))
+            .unwrap_or_default();
+        Self {
+            interval,
+            next: tokio::sync::Mutex::new(tokio::time::Instant::now()),
+        }
+    }
+
+    async fn complete(
+        &self,
+        army: &Army,
+        secret: &str,
+        group: &str,
+        request: &crate::protocol::Messages,
+    ) -> Result<(Value, Option<String>), Failure> {
+        let start = {
+            let mut next = self.next.lock().await;
+            let start = (*next).max(tokio::time::Instant::now());
+            *next = start + self.interval;
+            start
+        };
+        tokio::time::sleep_until(start).await;
+        tokio::time::timeout(
+            Duration::from_secs(35),
+            complete_message(army, secret, group, request),
+        )
+        .await
+        .unwrap_or_else(|_| Err(Failure::new("upstream_timeout", 503)))
+    }
+}
+
 pub async fn verify_model(
     army: &Army,
     secret: &str,
     group: &str,
     model: &str,
+    pace: &ProbePace,
 ) -> Result<Option<String>, Failure> {
-    let tool = json!({
-        "type": "function",
-        "function": {
+    let mut request = json!({
+        "model": model,
+        "max_tokens": 640,
+        "stream": true,
+        "system": [{"type":"text", "text":"This is a minimal Claude Code tool round trip."}],
+        "messages": [
+            {"role": "user", "content": [{"type":"text", "text":"Call army_connection_check once with label check. Once it returns, reply with only its marker."}]}
+        ],
+        "tools": [{
             "name": "army_connection_check",
             "description": "Returns a short connectivity marker for a QA label.",
-            "parameters": {
+            "input_schema": {
                 "type": "object",
                 "properties": {"label": {"type": "string"}},
                 "required": ["label"],
                 "additionalProperties": false
             }
-        }
+        }],
+        "tool_choice": {"type": "auto"}
     });
-    let prompt = json!({
-        "role": "user",
-        "content": "Call the army_connection_check tool once with label 'check'. After receiving the result, repeat its marker exactly."
-    });
-    let (reply, id) = army
-        .complete(
-            secret,
-            &json!({
-                "models": [model], "group": group, "messages": [prompt], "tools": [tool],
-                "tool_choice": "auto", "max_tokens": 384
-            }),
-        )
+    let convert = |request: Value| {
+        serde_json::from_value(request).map_err(|_| Failure::new("invalid_request", 400))
+    };
+    let (reply, id) = pace
+        .complete(army, secret, group, &convert(request.clone())?)
         .await?;
-    ensure_model(&reply, model, id.clone())?;
-
-    let call = reply
-        .pointer("/choices/0/message/tool_calls/0")
-        .filter(|call| {
-            call.pointer("/function/name").and_then(Value::as_str) == Some("army_connection_check")
-                && call.get("id").and_then(Value::as_str).is_some_and(safe_id)
-                && call
-                    .pointer("/function/arguments")
-                    .and_then(Value::as_str)
-                    .and_then(|args| serde_json::from_str::<Value>(args).ok())
-                    .is_some_and(|args| args.get("label").and_then(Value::as_str) == Some("check"))
-        })
-        .ok_or_else(|| Failure {
-            request_id: id.clone(),
+    let content = reply["content"].as_array().ok_or_else(|| Failure {
+        request_id: id.clone(),
+        ..Failure::new("tool_call_missing", 422)
+    })?;
+    let calls: Vec<_> = content
+        .iter()
+        .filter(|block| block["type"] == "tool_use")
+        .collect();
+    if calls.len() != 1
+        || calls[0]["name"] != "army_connection_check"
+        || calls[0]["input"]["label"] != "check"
+        || !calls[0]["id"].as_str().is_some_and(safe_id)
+        || reply["stop_reason"] != "tool_use"
+    {
+        return Err(Failure {
+            request_id: id,
             ..Failure::new("tool_call_missing", 422)
-        })?;
-
+        });
+    }
     let marker = format!("ARMY-{}", uuid::Uuid::new_v4().simple());
-    let (reply, id) = army
-        .complete(
-            secret,
-            &json!({
-                "models": [model], "group": group, "tools": [tool], "tool_choice": "auto",
-                "max_tokens": 384, "messages": [
-                    prompt,
-                    {"role":"assistant", "content": null, "tool_calls":[call]},
-                    {"role":"tool", "tool_call_id":call["id"], "content":marker}
-                ]
-            }),
-        )
+    let messages = request["messages"]
+        .as_array_mut()
+        .expect("fixed probe messages");
+    messages.push(json!({"role":"assistant", "content":content}));
+    messages.push(json!({"role":"user", "content":[{
+        "type":"tool_result","tool_use_id":calls[0]["id"],
+        "content":[{"type":"text","text":marker}]
+    }]}));
+    let (reply, id) = pace
+        .complete(army, secret, group, &convert(request)?)
         .await?;
-    ensure_model(&reply, model, id.clone())?;
-    if !reply
-        .pointer("/choices/0/message/content")
-        .and_then(Value::as_str)
-        .is_some_and(|text| text.contains(&marker))
+    if reply["stop_reason"] != "end_turn"
+        || !reply["content"].as_array().is_some_and(|content| {
+            content.iter().any(|block| {
+                block["type"] == "text"
+                    && block["text"]
+                        .as_str()
+                        .is_some_and(|text| text.contains(&marker))
+            })
+        })
     {
         return Err(Failure {
             request_id: id,
@@ -355,18 +415,24 @@ mod tests {
                     Some(&json!(["label"]))
                 );
                 let messages = body["messages"].as_array().unwrap();
-                let result = if messages.len() == 1 {
+                let result = if messages.len() == 2 {
                     json!({"tool_calls":[{
                         "id":"call_qa", "type":"function",
                         "function":{"name":"army_connection_check","arguments":"{\"label\":\"check\"}"}
                     }]})
                 } else {
-                    assert_eq!(messages[2]["tool_call_id"], "call_qa");
-                    json!({"content":messages[2]["content"]})
+                    assert_eq!(messages[3]["tool_call_id"], "call_qa");
+                    json!({"content":messages[3]["content"]})
                 };
                 (
                     [("x-request-id", "qa-tool-check")],
-                    Json(json!({"model":model, "choices":[{"message":result}]})),
+                    Json(json!({
+                        "id":"qa-reply", "model":model,
+                        "choices":[{
+                            "finish_reason":if messages.len() == 2 { "tool_calls" } else { "stop" },
+                            "message":result
+                        }]
+                    })),
                 )
             }),
         );
@@ -378,6 +444,7 @@ mod tests {
             "qa-upstream",
             "qa-tools",
             model,
+            &ProbePace::new(None),
         )
         .await;
 

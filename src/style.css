@@ -70,7 +70,7 @@ svg { flex-shrink: 0; stroke-width: 1.8; }
 
 .workbench-bar {
   display: grid;
-  grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr);
+  grid-template-columns: minmax(0, 1fr) auto minmax(max-content, 1fr);
   align-items: center;
   min-block-size: 60px;
   gap: 12px;
@@ -82,6 +82,60 @@ svg { flex-shrink: 0; stroke-width: 1.8; }
 
 .workbench-brand, .workbench-actions { display: flex; align-items: center; gap: 8px; min-inline-size: 0; }
 .workbench-actions { justify-content: flex-end; }
+
+.integration-switch {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  min-block-size: 41px;
+  padding: 4px 8px;
+  border: 1px solid var(--stroke);
+  border-radius: 9px;
+  background: var(--surface);
+  color: var(--text);
+  font-size: .79rem;
+  font-weight: 750;
+  white-space: nowrap;
+}
+.integration-switch:not(:disabled):hover { border-color: var(--soft); }
+.integration-switch[aria-checked="true"] { border-color: var(--accent-line); background: var(--positive-bg); }
+.integration-switch img { object-fit: contain; flex: none; }
+.integration-state { color: var(--soft); font-size: .73rem; }
+.integration-switch[aria-checked="true"] .integration-state { color: var(--accent); }
+.switch-track {
+  display: grid;
+  align-items: center;
+  inline-size: 30px;
+  block-size: 18px;
+  padding: 2px;
+  border: 1px solid #838894;
+  border-radius: 10px;
+  background: #333741;
+}
+.switch-track > span {
+  inline-size: 12px;
+  block-size: 12px;
+  border-radius: 50%;
+  background: #e0e3e7;
+  transition: transform 160ms ease;
+}
+.integration-switch[aria-checked="true"] .switch-track { border-color: var(--accent); background: var(--accent); }
+.integration-switch[aria-checked="true"] .switch-track > span { transform: translateX(12px); background: #073329; }
+.check-progress {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 11px;
+  padding: 12px 14px;
+  margin-block-end: 14px;
+  border: 1px solid var(--stroke);
+  border-radius: 10px;
+  color: var(--text);
+  font-size: .86rem;
+}
+.check-progress > svg { color: var(--accent); }
+.check-progress bdi { color: var(--soft); margin-inline-start: 4px; font-variant-numeric: tabular-nums; }
+.check-progress progress { inline-size: min(100%, 15rem); accent-color: var(--accent); }
 
 .brand {
   display: inline-flex;
@@ -600,25 +654,13 @@ input::placeholder { color: var(--soft); opacity: 1; }
 .feedback.warning { background: #342819; border-color: #705631; color: var(--warning); }
 .feedback small { display: block; font-size: .84rem; margin-block-start: 3px; }
 
-.session-bar {
-  display: flex;
-  justify-content: space-between;
-  align-items: center;
-  flex-wrap: wrap;
-  gap: 8px;
-  margin-block-end: 14px;
-  padding: 8px 10px;
-  border: 1px solid var(--accent-line);
-  border-radius: var(--radius);
-  background: var(--accent-bg);
-}
-.session-bar > span, .session-actions, .update-actions {
+.update-actions {
   display: flex;
   align-items: center;
   flex-wrap: wrap;
   gap: 8px;
 }
-.session-bar > span svg, .update-button { color: var(--accent); }
+.update-button { color: var(--accent); }
 .update-bar { display: flex; justify-content: flex-end; margin-block-end: 12px; }
 .update-actions small { color: var(--soft); }
 .update-setting { margin-block-start: 14px; }
@@ -681,13 +723,14 @@ input::placeholder { color: var(--soft); opacity: 1; }
 
 @media (max-width: 500px) {
   .shell { padding: 6px; gap: 6px; }
-  .workbench-bar { padding: 6px 8px; }
+  .workbench-bar { padding: 6px 8px; grid-template-columns: minmax(0, 1fr); }
   .workbench-brand, .workbench-actions { gap: 5px; }
+  .workbench-actions { grid-row: 2; justify-content: space-between; }
   .brand { gap: 4px; font-size: 1rem; }
   .brand img { inline-size: 30px; block-size: 30px; }
   .account { padding-inline: 6px; }
   .account bdi { display: none; }
-  .navigation { justify-self: stretch; }
+  .navigation { grid-row: 3; justify-self: stretch; }
   .navigation button { flex: 1; min-block-size: 44px; padding-inline: 5px; }
   .content { padding: 12px; }
   h1 { font-size: 1.72rem; }

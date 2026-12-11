@@ -96,7 +96,7 @@ pub async fn apply_update(
     let _ = progress.send(Progress::Installing);
     {
         let mut session = app.session.lock().await;
-        app.stop_bridge(&mut session);
+        app.stop_claude(&mut session)?;
     }
     update
         .install(bytes)
