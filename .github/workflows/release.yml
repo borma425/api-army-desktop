@@ -112,41 +112,42 @@ jobs:
           test "$(gh release view "$RELEASE_TAG" --json isDraft --jq .isDraft)" = true
           gh release view "$RELEASE_TAG" --json body --jq .body > "$RUNNER_TEMP/api-army-release-notes"
           python3 - <<'PYTHON'
-          import json, os, re
+          import json, os
           from pathlib import Path
           from urllib.parse import quote
 
           directory = Path("release")
+          temp = Path(os.environ["RUNNER_TEMP"])
           tag = os.environ["RELEASE_TAG"]
           repo = os.environ["GH_REPO"]
-          for asset in sorted(directory.rglob("*")):
-              if asset.is_file():
-                  name = re.sub(r"[^a-zA-Z0-9._-]", ".", asset.name)
-                  if name != asset.name:
-                      destination = asset.with_name(name)
-                      if destination.exists():
-                          raise SystemExit(f"Duplicate release asset: {name}")
-                      asset.rename(destination)
-          patterns = {
-              "linux-x86_64": "*.AppImage",
-              "linux-x86_64-deb": "*.deb",
-              "windows-x86_64": "*-setup.exe",
+          notes = (temp / "api-army-release-notes").read_text().strip()
+          packages = {
+              "windows-x86_64": ("*-setup.exe", "API-Army-Windows-x64-setup.exe", "Windows x64 installer"),
+              "linux-x86_64-deb": ("*.deb", "API-Army-Linux-x64.deb", "Linux x64 Debian package"),
+              "linux-x86_64": ("*.AppImage", "API-Army-Linux-x64.AppImage", "Linux x64 AppImage"),
           }
           platforms = {}
-          for platform, pattern in patterns.items():
+          downloads = []
+          for platform, (pattern, name, label) in packages.items():
               asset, = directory.rglob(pattern)
-              signature = Path(str(asset) + ".sig").read_text().strip()
-              if not signature:
+              signature = asset.with_name(asset.name + ".sig")
+              signature_text = signature.read_text().strip()
+              if not signature_text:
                   raise SystemExit(f"Empty signature for {asset.name}")
-              platforms[platform] = {
-                  "url": f"https://github.com/{repo}/releases/download/{quote(tag)}/{quote(asset.name)}",
-                  "signature": signature,
-              }
+              asset.rename(asset.with_name(name))
+              signature.rename(signature.with_name(name + ".sig"))
+              url = f"https://github.com/{repo}/releases/download/{quote(tag)}/{name}"
+              platforms[platform] = {"url": url, "signature": signature_text}
+              downloads.append(f"- [{label}]({url})")
           (directory / "latest.json").write_text(json.dumps({
               "version": tag.removeprefix("v"),
-              "notes": (Path(os.environ["RUNNER_TEMP"]) / "api-army-release-notes").read_text().strip(),
+              "notes": notes,
               "platforms": platforms,
           }, indent=2) + "\n")
+          body = "## Downloads\n\n" + "\n".join(downloads)
+          if notes:
+              body += "\n\n## What’s new\n\n" + notes
+          (temp / "api-army-public-release.md").write_text(body + "\n")
           PYTHON
           mapfile -d '' assets < <(find release -type f -print0)
           gh release upload "$RELEASE_TAG" "${assets[@]}" --clobber
@@ -161,4 +162,4 @@ jobs:
           if missing:
               raise SystemExit("Missing updater assets: " + ", ".join(sorted(missing)))
           PYTHON
-          gh release edit "$RELEASE_TAG" --draft=false --latest
+          gh release edit "$RELEASE_TAG" --notes-file "$RUNNER_TEMP/api-army-public-release.md" --draft=false --latest
