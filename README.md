@@ -1,8 +1,8 @@
 <div align="center">
   <img src="src-tauri/icons/128x128@2x.png" width="108" height="108" alt="">
   <h1>API Army</h1>
-  <p><strong>Run models from your API Army account in supported coding tools.</strong></p>
-  <p>Check model compatibility, manage integrations, and review usage from one desktop app.</p>
+  <p><strong>Run API Army models inside your coding tool’s native harness.</strong></p>
+  <p>Use your models in Claude Code and Codex, or call the API directly from the apps you build.</p>
   <p>
     <a href="https://github.com/borma425/api-army-desktop/releases/latest/download/API-Army-Windows-x64-setup.exe"><img src=".github/media/windows-download.png" width="188" height="55" alt="Download the Windows x64 installer"></a>
     <a href="https://github.com/borma425/api-army-desktop/releases/latest/download/API-Army-Linux-x64.deb"><img src=".github/media/linux-download.png" width="188" height="55" alt="Download the Linux x64 Debian package"></a>
@@ -10,7 +10,7 @@
   <p>
     <a href="https://github.com/borma425/api-army-desktop/releases/latest/download/API-Army-Linux-x64.AppImage">Linux AppImage</a> ·
     <a href="https://github.com/borma425/api-army-desktop/releases/latest">Release notes</a> ·
-    <a href="LICENSE">MIT license</a>
+    <a href="https://borminto.com/login">Sign in to Borminto</a>
   </p>
 </div>
 
@@ -21,20 +21,30 @@ The screenshots show a demo workspace. Your catalog depends on the models availa
 ## Get started
 
 1. Download the installer for your system. On Linux, use the Debian package on Debian or Ubuntu, or make the AppImage executable and open it.
-2. Connect an API Army application or group key. You can save the key in your system credential store or use it for the current session.
+2. Open the API Army dashboard in Borminto and create an application or group key. In the desktop app, connect that key. You can save it in your system credential store or use it for the current session.
 3. In **Models**, choose a default model and group. In **Integration**, turn on the tool you use.
 4. Start a new session in that tool. Reload an open editor or restart an open client so it picks up the connection.
 
-## Coding integrations
+## Run models in Claude Code and Codex
+
+API Army routes requests from the tool’s own harness to your selected models. You keep the native model picker, sessions, tool calls, and approval prompts.
 
 | Tool | Where you can use it |
 | --- | --- |
-| Claude Code | Terminal and supported editor extensions, including VS Code |
+| Claude Code | Terminal and the Claude Code extension in supported editors, including VS Code and Antigravity |
 | Codex | Desktop, terminal, and supported editor extensions |
 
 API Army applies the selected integration to local clients that use their standard configuration. Keep API Army open while connected. Turn a switch off to restore that tool’s original settings, then start a new session.
 
 ![The API Army Integration tab shows independent Claude Code and Codex switches, along with usage and settings.](.github/media/integrations.png)
+
+## Use the API in your own apps
+
+Use API Army as one OpenAI-compatible provider for client apps, chatbots, and backend automations. Group your model sources in the Borminto dashboard and call every group available to your application key through `https://borminto.com/api/v1`. Keep the key on your backend and use model IDs returned by `GET /api/v1/models`. [API quickstart](https://docs.borminto.com/quickstart)
+
+**Use OpenRouter as a backup source.** Add OpenRouter as an OpenAI-compatible source in the same group using your OpenRouter API key. Put its source ID after your primary sources in `provider.order`. Leave `provider.allow_fallbacks` enabled. When a primary source reaches its limit or rejects a request in a way that permits fallback, API Army can try OpenRouter within that request. Your app keeps using the same API Army key. The response’s `provider` field identifies the source that answered. [Routing guide](https://docs.borminto.com/api-army/routing)
+
+**Cover outages and API Army key limits.** In your backend, configure a direct OpenRouter fallback with its own key for eligible outages or an exhausted API Army allowance. Choose a backup model with the capabilities your app needs and send yourself an email when the fallback activates. Set a spending cap in OpenRouter to control backup costs.
 
 ## Models, usage, and logs
 
