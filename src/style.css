@@ -150,7 +150,7 @@ svg { flex-shrink: 0; stroke-width: 1.8; }
   letter-spacing: -.025em;
   white-space: nowrap;
 }
-.brand strong { color: var(--accent); font-weight: 810; }
+.brand strong { color: #a5edfa; font-weight: 810; }
 
 .navigation {
   display: flex;
@@ -233,7 +233,7 @@ h1 { letter-spacing: -.03em; }
 }
 .connect { max-inline-size: 440px; padding-block: 14px 28px; }
 .connect h1 { font-size: 2.7rem; }
-.lead-icon, .workspace-icon {
+.workspace-icon {
   display: grid;
   flex: none;
   place-items: center;
@@ -244,7 +244,7 @@ h1 { letter-spacing: -.03em; }
   color: var(--accent);
   background: var(--accent-bg);
 }
-.lead-icon { margin-block-end: 14px; }
+.onboarding-mark { display: block; margin-block-end: 14px; }
 
 form { margin-block-start: 23px; }
 form > label:not(.checkbox) { display: block; font-weight: 760; margin-block-end: 6px; }

@@ -1,5 +1,5 @@
 <div align="center">
-  <img src="src-tauri/icons/128x128.png" width="72" height="72" alt="">
+  <img src="src-tauri/icons/128x128@2x.png" width="108" height="108" alt="">
   <h1>API Army</h1>
   <p><strong>Run models from your API Army account in supported coding tools.</strong></p>
   <p>Check model compatibility, manage integrations, and review usage from one desktop app.</p>
@@ -14,7 +14,9 @@
   </p>
 </div>
 
-![The API Army Models tab shows available groups and verified models by provider.](.github/media/models.png)
+![The API Army Models tab shows compatible models from Anthropic, Google, and OpenAI in a demo workspace.](.github/media/models.png)
+
+The screenshots show a demo workspace. Your catalog depends on the models available to your API Army key.
 
 ## Get started
 

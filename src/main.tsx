@@ -11,7 +11,7 @@ import "@fontsource-variable/manrope";
 import { copy, failureCopy, type Copy } from "./copy";
 import { ModelGraph, type Model, type ModelSelection } from "./model-graph";
 import { UpdateControl, UpdateOffer, useAppUpdate } from "./app-update";
-import mark from "./mark.svg";
+import mark from "../src-tauri/icons/128x128@2x.png";
 import claudeIcon from "./providers/claude-64.png";
 import codexIcon from "./providers/codex-64.png";
 import "./style.css";
@@ -374,7 +374,7 @@ function App() {
     <header className="workbench-bar">
       <div className="workbench-brand">
         <a className="brand" href="#content" onClick={() => go("models")} aria-label="API Army">
-          <img src={mark} alt="" width="36" height="36" />
+          <img src={mark} alt="" width="42" height="42" />
           <span dir="ltr">API <strong>Army</strong></span>
         </a>
         {view && <button className="account" type="button" aria-label={t.usage} title={t.usage} onClick={goUsage}>
@@ -410,7 +410,7 @@ function App() {
         </div>}
         {page === "models" && !view && <div className="onboarding">
           <section className="connect">
-            <div className="lead-icon"><KeyRound size={25} aria-hidden="true" /></div>
+            <img className="onboarding-mark" src={mark} alt="" width="72" height="72" />
             <h1>{t.authTitle}</h1>
             <p className="intro">{t.authBody}<bdi dir="ltr" className="brand-reference">Claude Code and Codex.</bdi></p>
             <form onSubmit={connect}>
