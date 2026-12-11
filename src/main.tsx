@@ -220,8 +220,7 @@ function App() {
   }
 
   function acceptConnection(next: View) {
-    const available = [...new Set(next.models.flatMap((item) => item.groups))];
-    setGroup(next.key.group ?? (available.length === 1 ? available[0] : ""));
+    setGroup(next.key.group ?? "");
     setSelected(null);
     setView(next);
     setQuery("");

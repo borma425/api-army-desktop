@@ -115,6 +115,7 @@ export const failureCopy: Record<string, string> = {
   group_disabled: "This group is disabled.",
   source_unavailable: "The model’s source is temporarily unavailable. Try another model from the catalog.",
   pool_exhausted: "This model’s source had no available capacity. Run the compatibility check again later.",
+  pool_unavailable: "This model’s source is temporarily unavailable.",
   upstream_rejected: "The model’s source rejected the request. Check diagnostics or try another model.",
   upstream_error: "The model’s source returned an error. Try another model or retry.",
   connection_failed: "Couldn’t reach API Army. Check your internet connection.",
