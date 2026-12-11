@@ -3,7 +3,7 @@ import { createRoot } from "react-dom/client";
 import { invoke } from "@tauri-apps/api/core";
 import { open as pickPath } from "@tauri-apps/plugin-dialog";
 import {
-  Activity, ArrowDown, ArrowLeft, ArrowRight, ArrowUpRight, Box, Braces, Check,
+  Activity, ArrowDown, ArrowLeft, ArrowRight, ArrowUpRight, Box, Check,
   ChevronDown, CircleAlert, CircleHelp, CodeXml, Eye, EyeOff, FolderOpen, KeyRound,
   Layers3, Link2, LoaderCircle, LockKeyhole, Monitor, Network, Plug, Radio, RefreshCw, Search,
   ShieldCheck, Terminal, X,
@@ -11,10 +11,10 @@ import {
 import "@fontsource-variable/cairo";
 import "@fontsource-variable/manrope";
 import { copy, failureCopy, type Copy, type Language } from "./copy";
+import { ModelGraph, type Model, type ModelSelection } from "./model-graph";
 import mark from "./mark.svg";
 import "./style.css";
 
-type Model = { id: string; owned_by: string; output_modalities: string[]; groups: string[] };
 type KeyStatus = {
   application: string;
   group: string | null;
@@ -155,7 +155,7 @@ function App() {
   const [reveal, setReveal] = useState(false);
   const [remember, setRemember] = useState(false);
   const [group, setGroup] = useState("");
-  const [selected, setSelected] = useState("");
+  const [selected, setSelected] = useState<ModelSelection | null>(null);
   const [query, setQuery] = useState("");
   const [executable, setExecutable] = useState<string | null>(null);
   const [workspace, setWorkspace] = useState<string | null>(null);
@@ -196,8 +196,9 @@ function App() {
     return view?.models.filter((model) => (!group || model.groups.includes(group)) &&
       (!term || model.id.toLowerCase().includes(term) || model.owned_by.toLowerCase().includes(term))) ?? [];
   }, [view, group, query]);
-  const model = visible.find((item) => item.id === selected);
-  const modelGroup = model && (group || (model.groups.length === 1 ? model.groups[0] : ""));
+  const model = selected ? visible.find((item) => item.id === selected.id &&
+    (selected.group ? item.groups.includes(selected.group) : item.groups.length === 0)) : undefined;
+  const modelGroup = model && selected?.group;
   const state = view && model ? phase(view, model, modelGroup || "") : "unchecked";
   const verified = state === "ready" || state === "experimental";
   const canLaunch = Boolean(ide?.extensionSupported && (ide?.executable || executable));
@@ -205,13 +206,19 @@ function App() {
   function filterGroup(next: string) {
     if (next === group) return;
     setGroup(next);
-    if (next && !model?.groups.includes(next)) setSelected("");
+    if (next) setSelected(model?.groups.includes(next) ? { id: model.id, group: next } : null);
+  }
+
+  function chooseModel(selection: ModelSelection) {
+    setSelected(selection);
+    setError(null);
+    setNotice(null);
   }
 
   function acceptConnection(next: View) {
     const available = [...new Set(next.models.flatMap((item) => item.groups))];
     setGroup(next.key.group ?? (available.length === 1 ? available[0] : ""));
-    setSelected("");
+    setSelected(null);
     setView(next);
     setQuery("");
   }
@@ -391,28 +398,18 @@ function App() {
             </div>
           </header>
           {view.storageWarning && <p className="feedback warning"><LockKeyhole size={17} aria-hidden="true" />{t.memoryWarning}</p>}
-          <div className="workspace-grid">
+          <div className={model || active ? "workspace-grid has-selection" : "workspace-grid"}>
             <section className="catalog" aria-label={t.catalog}>
               <div className="catalog-controls">
                 <div className="search"><Search size={18} aria-hidden="true" /><input value={query} onChange={(event) => setQuery(event.currentTarget.value)} placeholder={t.search} aria-label={t.search} dir="auto" /></div>
                 <GroupSelect groups={groups} value={group} fixed={Boolean(view.key.group)} disabled={Boolean(busy)} t={t} onChange={filterGroup} />
               </div>
               {(group || query.trim()) && <p className="result-count" role="status">{t.filteredCount} <bdi dir="ltr">{numbers.format(visible.length)} / {numbers.format(view.models.length)}</bdi></p>}
-              {visible.length ? <ul className="model-list">
-                {visible.map((item) => {
-                  const itemGroup = group || (item.groups.length === 1 ? item.groups[0] : "");
-                  return <li key={item.id}>
-                    <button className={"model-row " + (item.id === selected ? "chosen" : "")} type="button"
-                      onClick={() => { setSelected(item.id); setError(null); setNotice(null); }} aria-pressed={selected === item.id} disabled={Boolean(busy)}>
-                      <span className="model-icon">{isText(item) ? <Braces size={18} aria-hidden="true" /> : <Layers3 size={18} aria-hidden="true" />}</span>
-                      <span className="model-name"><bdi>{item.id}</bdi><small><bdi>{item.owned_by}</bdi></small></span>
-                      <Badge state={phase(view, item, itemGroup)} t={t} />
-                    </button>
-                  </li>;
-                })}
-              </ul> : <div className="empty"><Search size={24} aria-hidden="true" /><strong>{t.noModels}</strong><p>{view.models.length ? t.searchHint : t.emptyModels}</p></div>}
+              {visible.length ? <ModelGraph models={visible} groupFilter={group} selection={selected} searching={Boolean(query.trim())}
+                disabled={Boolean(busy)} t={t} language={language} numbers={numbers} onSelect={chooseModel} />
+                : <div className="empty"><Search size={24} aria-hidden="true" /><strong>{t.noModels}</strong><p>{view.models.length ? t.searchHint : t.emptyModels}</p></div>}
             </section>
-            <section className={"selection " + (model ? "highlight" : "")} aria-label={t.selection}>
+            {(model || active) && <section className={"selection " + (model ? "highlight" : "")} aria-label={t.selection}>
               <div className="selection-header"><CodeXml size={17} aria-hidden="true" /><h2>{t.selection}</h2></div>
               {model ? <>
                 <div className="selected-name"><bdi>{model.id}</bdi></div>
@@ -438,7 +435,7 @@ function App() {
                 onClick={() => void run("stop", () => invoke("stop_ide"), () => { setActive(false); setNotice("stopped"); })}>
                 <X size={15} aria-hidden="true" />{t.stop}
               </button>}
-            </section>
+            </section>}
           </div>
         </>}
 
