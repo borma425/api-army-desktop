@@ -87,9 +87,6 @@ jobs:
       GH_REPO: ${{ github.repository }}
       RELEASE_TAG: ${{ github.ref_name }}
     steps:
-      - uses: actions/checkout@v4
-        with:
-          fetch-tags: true
       - uses: actions/download-artifact@v4
         with:
           pattern: api-army-*
@@ -99,7 +96,13 @@ jobs:
         run: |
           if ! gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
             tag_notes="$RUNNER_TEMP/api-army-tag-notes"
-            git for-each-ref --format='%(contents)' "refs/tags/$RELEASE_TAG" > "$tag_notes"
+            tag_ref=$(gh api "repos/$GH_REPO/git/ref/tags/$RELEASE_TAG" --jq '.object | [.type, .sha] | @tsv')
+            IFS=$'\t' read -r tag_type tag_sha <<< "$tag_ref"
+            if [[ "$tag_type" == tag ]]; then
+              gh api "repos/$GH_REPO/git/tags/$tag_sha" --jq '.message' > "$tag_notes"
+            else
+              gh api "repos/$GH_REPO/git/commits/$tag_sha" --jq '.message' > "$tag_notes"
+            fi
             notes=(--notes-file "$tag_notes")
             if ! grep -q '[^[:space:]]' "$tag_notes"; then
               notes=(--generate-notes)
