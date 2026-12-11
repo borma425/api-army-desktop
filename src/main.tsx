@@ -1,11 +1,11 @@
-import { useEffect, useMemo, useState, type FormEvent, type ReactNode } from "react";
+import { useEffect, useId, useMemo, useRef, useState, type FormEvent, type KeyboardEvent, type ReactNode } from "react";
 import { createRoot } from "react-dom/client";
 import { invoke } from "@tauri-apps/api/core";
 import { open as pickPath } from "@tauri-apps/plugin-dialog";
 import {
   Activity, ArrowDown, ArrowLeft, ArrowRight, ArrowUpRight, Box, Braces, Check,
   ChevronDown, CircleAlert, CircleHelp, CodeXml, Eye, EyeOff, FolderOpen, KeyRound,
-  Layers3, Link2, LoaderCircle, LockKeyhole, Monitor, Plug, Radio, RefreshCw, Search,
+  Layers3, Link2, LoaderCircle, LockKeyhole, Monitor, Network, Plug, Radio, RefreshCw, Search,
   ShieldCheck, Terminal, X,
 } from "lucide-react";
 import "@fontsource-variable/cairo";
@@ -63,6 +63,86 @@ function Badge({ state, t }: { state: Phase; t: Copy }) {
   return <span className={"badge " + state}><Mark size={13} aria-hidden="true" />{t[state]}</span>;
 }
 
+function GroupSelect({ groups, value, disabled, fixed, t, onChange }: {
+  groups: string[];
+  value: string;
+  disabled: boolean;
+  fixed: boolean;
+  t: Copy;
+  onChange: (group: string) => void;
+}) {
+  const [expanded, setExpanded] = useState(false);
+  const [active, setActive] = useState(0);
+  const root = useRef<HTMLDivElement>(null);
+  const options = fixed ? [value] : ["", ...groups];
+  const current = Math.max(options.indexOf(value), 0);
+  const open = expanded && !disabled && !fixed;
+  const id = useId();
+  const optionId = (index: number) => `${id}-option-${index}`;
+
+  useEffect(() => {
+    if (!open) return;
+    function dismiss(event: PointerEvent) {
+      if (event.target instanceof Node && !root.current?.contains(event.target)) setExpanded(false);
+    }
+    document.addEventListener("pointerdown", dismiss);
+    return () => document.removeEventListener("pointerdown", dismiss);
+  }, [open]);
+
+  useEffect(() => {
+    if (open) document.getElementById(`${id}-option-${active}`)?.scrollIntoView({ block: "nearest" });
+  }, [active, id, open]);
+
+  function choose(index: number) {
+    if (options[index] !== undefined) onChange(options[index]);
+    setExpanded(false);
+  }
+
+  function handleKey(event: KeyboardEvent<HTMLButtonElement>) {
+    if (event.key === "Escape" && open) {
+      event.preventDefault();
+      event.stopPropagation();
+      setExpanded(false);
+    } else if (event.key === "ArrowDown" || event.key === "ArrowUp") {
+      event.preventDefault();
+      const step = event.key === "ArrowDown" ? 1 : -1;
+      setActive(open ? Math.max(0, Math.min(options.length - 1, active + step)) : current);
+      setExpanded(true);
+    } else if (open && (event.key === "Home" || event.key === "End")) {
+      event.preventDefault();
+      setActive(event.key === "Home" ? 0 : options.length - 1);
+    } else if (open && (event.key === "Enter" || event.key === " ")) {
+      event.preventDefault();
+      choose(active);
+    }
+  }
+
+  return <div className="group-select" ref={root}>
+    <button className="group-trigger" type="button" role="combobox" disabled={disabled || fixed}
+      aria-controls={`${id}-options`} aria-expanded={open} aria-haspopup="listbox"
+      aria-labelledby={`${id}-label ${id}-value`} aria-activedescendant={open ? optionId(active) : undefined}
+      onBlur={() => setExpanded(false)} onKeyDown={handleKey}
+      onClick={() => { setActive(current); setExpanded(!open); }}>
+      <span className="group-icon"><Layers3 size={16} aria-hidden="true" /></span>
+      <span className="group-value">
+        <small id={`${id}-label`}>{t.group}</small>
+        <strong id={`${id}-value`}><bdi>{value || t.allGroups}</bdi></strong>
+      </span>
+      {fixed ? <LockKeyhole className="group-chevron" size={14} aria-hidden="true" />
+        : <ChevronDown className="group-chevron" size={16} aria-hidden="true" />}
+    </button>
+    <ul className="group-options" id={`${id}-options`} role="listbox" aria-labelledby={`${id}-label`} hidden={!open}>
+      {options.map((group, index) => <li key={group} id={optionId(index)} role="option"
+        aria-selected={value === group} data-active={active === index || undefined}
+        onMouseDown={(event) => event.preventDefault()} onClick={() => choose(index)}>
+        <Layers3 size={15} aria-hidden="true" />
+        <bdi>{group || t.allGroups}</bdi>
+        {value === group && <Check size={16} aria-hidden="true" />}
+      </li>)}
+    </ul>
+  </div>;
+}
+
 function App() {
   const [language, setLanguage] = useState<Language>(() => localStorage.getItem("army-language") === "en" ? "en" : "ar");
   const [page, setPage] = useState<Page>("models");
@@ -108,7 +188,9 @@ function App() {
     setUsageRequested(false);
   }, [page, usageRequested]);
 
-  const groups = useMemo(() => [...new Set(view?.models.flatMap((model) => model.groups))].sort(), [view]);
+  const groups = useMemo(() => [...new Set(view?.models.flatMap((model) => model.groups))]
+    .sort((first, second) => first.localeCompare(second, undefined, { numeric: true })), [view]);
+  const numbers = useMemo(() => new Intl.NumberFormat(language === "ar" ? "ar-EG" : "en"), [language]);
   const visible = useMemo(() => {
     const term = query.trim().toLowerCase();
     return view?.models.filter((model) => (!group || model.groups.includes(group)) &&
@@ -119,6 +201,12 @@ function App() {
   const state = view && model ? phase(view, model, modelGroup || "") : "unchecked";
   const verified = state === "ready" || state === "experimental";
   const canLaunch = Boolean(ide?.extensionSupported && (ide?.executable || executable));
+
+  function filterGroup(next: string) {
+    if (next === group) return;
+    setGroup(next);
+    if (next && !model?.groups.includes(next)) setSelected("");
+  }
 
   function acceptConnection(next: View) {
     const available = [...new Set(next.models.flatMap((item) => item.groups))];
@@ -221,11 +309,17 @@ function App() {
 
   return <div className="shell">
     <a className="skip" href="#content">{t.skip}</a>
-    <aside className="sidebar">
-      <a className="brand" href="#content" onClick={() => go("models")} aria-label="API Army">
-        <img src={mark} alt="" width="42" height="42" />
-        <span dir="ltr">API <strong>Army</strong></span>
-      </a>
+    <header className="workbench-bar">
+      <div className="workbench-brand">
+        <a className="brand" href="#content" onClick={() => go("models")} aria-label="API Army">
+          <img src={mark} alt="" width="36" height="36" />
+          <span dir="ltr">API <strong>Army</strong></span>
+        </a>
+        {view && <button className="account" type="button" aria-label={t.usage} title={t.usage} onClick={goUsage}>
+          <ShieldCheck size={17} aria-hidden="true" />
+          <bdi>{view.key.application}</bdi>
+        </button>}
+      </div>
       <nav className="navigation" aria-label={language === "ar" ? "التنقّل" : "Navigation"}>
         {([
           ["models", Layers3],
@@ -237,29 +331,15 @@ function App() {
           </button>
         )}
       </nav>
-      <div className="sidebar-bottom">
-        {view && <button className="account" type="button" aria-label={t.usage}
-          onClick={goUsage}>
-          <div className="account-icon"><ShieldCheck size={17} aria-hidden="true" /></div>
-          <div><small>{t.usage}</small><strong><bdi>{view.key.application}</bdi></strong></div>
-        </button>}
+      <div className="workbench-actions">
+        <span className={"connection " + (view ? "up" : "")} role="status">
+          <span />{view ? t.live : busy === "restore" ? t.restoring : t.offline}
+        </span>
         <button className="language" type="button" onClick={() => setLanguage(language === "ar" ? "en" : "ar")}>
-          <span aria-hidden="true">Aa</span>{t.language}
+          <span aria-hidden="true">Aa</span><bdi>{t.language}</bdi>
         </button>
       </div>
-    </aside>
-    <div className="main">
-      <div className="topline">
-        <span className="section-name"><span className="section-point" />{t[page]}</span>
-        <div className="topline-actions">
-          {view && <button className="quick-usage" type="button" onClick={goUsage}>
-            <Activity size={14} aria-hidden="true" />{t.usage}
-          </button>}
-          <span className={"connection " + (view ? "up" : "")}>
-            <span />{view ? t.live : busy === "restore" ? t.restoring : t.offline}
-          </span>
-        </div>
-      </div>
+    </header>
       <main className="content" id="content" tabIndex={-1}>
         {statusBanner()}
         {page === "models" && !view && <div className="onboarding">
@@ -295,26 +375,29 @@ function App() {
         </div>}
 
         {page === "models" && view && <>
-          <div className="page-heading">
-            <div><h1>{t.catalog}</h1><p className="intro">{t.catalogNote}</p></div>
-            <button type="button" className="secondary compact" onClick={() => void run("refresh", () => invoke<View>("refresh"), setView)} disabled={Boolean(busy)}>
-              <RefreshCw size={16} className={busy === "refresh" ? "spin" : ""} aria-hidden="true" />{t.refresh}
-            </button>
-          </div>
+          <header className="page-heading workspace-heading">
+            <div className="workspace-title">
+              <span className="workspace-icon"><Network size={24} aria-hidden="true" /></span>
+              <div><h1>{t.catalog}</h1><p className="intro">{t.catalogNote}</p></div>
+            </div>
+            <div className="workspace-tools">
+              <dl className="workspace-counts">
+                <div><dt>{t.groupCount}</dt><dd>{numbers.format(groups.length)}</dd></div>
+                <div><dt>{t.models}</dt><dd>{numbers.format(view.models.length)}</dd></div>
+              </dl>
+              <button type="button" className="secondary compact" onClick={() => void run("refresh", () => invoke<View>("refresh"), setView)} disabled={Boolean(busy)}>
+                <RefreshCw size={16} className={busy === "refresh" ? "spin" : ""} aria-hidden="true" />{t.refresh}
+              </button>
+            </div>
+          </header>
           {view.storageWarning && <p className="feedback warning"><LockKeyhole size={17} aria-hidden="true" />{t.memoryWarning}</p>}
           <div className="workspace-grid">
             <section className="catalog" aria-label={t.catalog}>
               <div className="catalog-controls">
-                <div className="search"><Search size={17} aria-hidden="true" /><input value={query} onChange={(event) => setQuery(event.currentTarget.value)} placeholder={t.search} aria-label={t.search} /></div>
-                <label className="group-select">
-                  <Layers3 size={15} aria-hidden="true" />
-                  <select value={group} aria-label={t.group} disabled={Boolean(view.key.group) || Boolean(busy)} onChange={(event) => { setGroup(event.currentTarget.value); setSelected(""); }}>
-                    {!view.key.group && <option value="">{t.allGroups}</option>}
-                    {(view.key.group ? [view.key.group] : groups).map((value) => <option dir="ltr" key={value} value={value}>{value}</option>)}
-                  </select>
-                  <ChevronDown size={14} aria-hidden="true" />
-                </label>
+                <div className="search"><Search size={18} aria-hidden="true" /><input value={query} onChange={(event) => setQuery(event.currentTarget.value)} placeholder={t.search} aria-label={t.search} dir="auto" /></div>
+                <GroupSelect groups={groups} value={group} fixed={Boolean(view.key.group)} disabled={Boolean(busy)} t={t} onChange={filterGroup} />
               </div>
+              {(group || query.trim()) && <p className="result-count" role="status">{t.filteredCount} <bdi dir="ltr">{numbers.format(visible.length)} / {numbers.format(view.models.length)}</bdi></p>}
               {visible.length ? <ul className="model-list">
                 {visible.map((item) => {
                   const itemGroup = group || (item.groups.length === 1 ? item.groups[0] : "");
@@ -333,7 +416,10 @@ function App() {
               <div className="selection-header"><CodeXml size={17} aria-hidden="true" /><h2>{t.selection}</h2></div>
               {model ? <>
                 <div className="selected-name"><bdi>{model.id}</bdi></div>
-                <Badge state={state} t={t} />
+                <div className="selection-meta">
+                  <Badge state={state} t={t} />
+                  {modelGroup && <span className="selection-group"><Layers3 size={14} aria-hidden="true" /><bdi>{modelGroup}</bdi></span>}
+                </div>
                 <p className="hint">{!isText(model) ? t.imageOnlyDescription : !modelGroup ? t.groupNeeded
                   : state === "experimental" ? t.experimentalDescription : verified ? t.verifiedDescription : t.untestedDescription}</p>
                 {modelGroup && isText(model) && <div className="selection-actions">
@@ -399,7 +485,6 @@ function App() {
           </section>
         </>}
       </main>
-    </div>
   </div>;
 }
 
