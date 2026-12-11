@@ -70,7 +70,7 @@ svg { flex-shrink: 0; stroke-width: 1.8; }
 
 .workbench-bar {
   display: grid;
-  grid-template-columns: minmax(0, 1fr) auto minmax(max-content, 1fr);
+  grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr);
   align-items: center;
   min-block-size: 60px;
   gap: 12px;
@@ -87,8 +87,10 @@ svg { flex-shrink: 0; stroke-width: 1.8; }
   display: inline-flex;
   align-items: center;
   gap: 7px;
-  min-block-size: 41px;
-  padding: 4px 8px;
+  justify-content: flex-end;
+  min-inline-size: 84px;
+  min-block-size: 44px;
+  padding: 4px 10px;
   border: 1px solid var(--stroke);
   border-radius: 9px;
   background: var(--surface);
@@ -99,7 +101,6 @@ svg { flex-shrink: 0; stroke-width: 1.8; }
 }
 .integration-switch:not(:disabled):hover { border-color: var(--soft); }
 .integration-switch[aria-checked="true"] { border-color: var(--accent-line); background: var(--positive-bg); }
-.integration-switch img { object-fit: contain; flex: none; }
 .integration-state { color: var(--soft); font-size: .73rem; }
 .integration-switch[aria-checked="true"] .integration-state { color: var(--accent); }
 .switch-track {
@@ -667,6 +668,26 @@ input::placeholder { color: var(--soft); opacity: 1; }
 
 .settings { max-inline-size: 900px; }
 .settings-list { overflow: clip; }
+.integration-panel-heading {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 12px;
+  padding: 14px;
+  border-block-end: 1px solid var(--stroke);
+}
+.integration-panel-heading h2 { margin: 0; font-size: 1.07rem; }
+.integration-panel-heading p { margin: 4px 0 0; color: var(--soft); font-size: .86rem; }
+.integration-icon {
+  display: grid;
+  place-items: center;
+  inline-size: 42px;
+  block-size: 42px;
+  background: var(--surface);
+  border: 1px solid var(--stroke);
+  border-radius: 9px;
+}
+.integration-icon img { object-fit: contain; }
 .setting {
   display: flex;
   align-items: center;
@@ -723,14 +744,13 @@ input::placeholder { color: var(--soft); opacity: 1; }
 
 @media (max-width: 500px) {
   .shell { padding: 6px; gap: 6px; }
-  .workbench-bar { padding: 6px 8px; grid-template-columns: minmax(0, 1fr); }
+  .workbench-bar { padding: 6px 8px; }
   .workbench-brand, .workbench-actions { gap: 5px; }
-  .workbench-actions { grid-row: 2; justify-content: space-between; }
   .brand { gap: 4px; font-size: 1rem; }
   .brand img { inline-size: 30px; block-size: 30px; }
   .account { padding-inline: 6px; }
   .account bdi { display: none; }
-  .navigation { grid-row: 3; justify-self: stretch; }
+  .navigation { justify-self: stretch; }
   .navigation button { flex: 1; min-block-size: 44px; padding-inline: 5px; }
   .content { padding: 12px; }
   h1 { font-size: 1.72rem; }
@@ -742,6 +762,7 @@ input::placeholder { color: var(--soft); opacity: 1; }
   .catalog-controls { padding: 9px; }
   .setting { gap: 8px; padding: 10px; flex-wrap: wrap; }
   .setting-actions { margin-inline-start: 43px; }
+  .integration-panel-heading { gap: 8px; padding: 10px; }
 }
 
 @media (max-width: 365px) {

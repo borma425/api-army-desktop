@@ -52,9 +52,8 @@ function message(code: string, fallback: string) {
   return failureCopy[code] ?? fallback;
 }
 
-function IntegrationSwitch({ name, icon, enabled, pending, disabled, onToggle }: {
+function IntegrationSwitch({ name, enabled, pending, disabled, onToggle }: {
   name: string;
-  icon: string;
   enabled: boolean;
   pending: boolean;
   disabled: boolean;
@@ -62,8 +61,6 @@ function IntegrationSwitch({ name, icon, enabled, pending, disabled, onToggle }:
 }) {
   return <button className="integration-switch" type="button" role="switch" aria-label={name}
     aria-checked={enabled} aria-busy={pending} disabled={disabled} onClick={onToggle}>
-    <img src={icon} width={21} height={21} alt="" />
-    <span className="integration-name">{name}</span>
     <span className="integration-state" aria-hidden="true">{pending ? copy.working : enabled ? copy.on : copy.off}</span>
     <span className="switch-track" aria-hidden="true"><span /></span>
   </button>;
@@ -375,8 +372,6 @@ function App() {
         )}
       </nav>
       <div className="workbench-actions">
-        <IntegrationSwitch name={t.code} icon={claudeIcon} enabled={claudeEnabled} pending={busy === "toggle"}
-          disabled={!view || launchDisabled} onToggle={toggleClaude} />
         <span className={"connection " + (view ? "up" : "")} role="status">
           <span />{view ? t.live : busy === "restore" ? t.restoring : t.offline}
         </span>
@@ -465,13 +460,25 @@ function App() {
                 {modelGroup && <span className="selection-group"><Layers3 size={14} aria-hidden="true" /><bdi>{modelGroup}</bdi></span>}
               </div>
               <p className="hint">{claudeEnabled ? t.changeModel : t.defaultOnEnable}</p>
+              {!claudeEnabled && <button className="secondary" type="button" onClick={() => go("integration")}>
+                <Link2 size={16} aria-hidden="true" />{t.integration}
+              </button>}
             </section>}
           </div>
         </>}
 
         {page === "integration" && <div className="settings">
-          <div className="page-heading"><div><h1>{t.ideTitle}</h1><p className="intro">{t.ideBody}</p></div></div>
-          <div className="settings-list">
+          <div className="page-heading"><div><h1>{t.integration}</h1><p className="intro">{t.integrationIntro}</p></div></div>
+          <section className="settings-list integration-panel" aria-labelledby="claude-integration">
+            <header className="integration-panel-heading">
+              <span className="integration-icon"><img src={claudeIcon} width={26} height={26} alt="" /></span>
+              <div>
+                <h2 id="claude-integration">{t.code}</h2>
+                <p>{!view ? t.connectToEnable : claudeEnabled ? t.activeClaude : t.ideBody}</p>
+              </div>
+              <IntegrationSwitch name={t.code} enabled={claudeEnabled} pending={busy === "toggle"}
+                disabled={!view || launchDisabled} onToggle={toggleClaude} />
+            </header>
             <Setting icon={<Terminal size={20} />} title={t.cli}
               description={claudeExecutable || ide?.claudeExecutable ? <code dir="ltr">{claudeExecutable || ide?.claudeExecutable}</code> : t.cliMissing}>
               {claudeExecutable && <button type="button" className="text-button" onClick={() => setClaudeExecutable(null)}>{t.automatic}</button>}
@@ -493,12 +500,10 @@ function App() {
               {workspace && <button type="button" className="text-button" onClick={() => setWorkspace(null)}>{t.clearFolder}</button>}
               <button type="button" className="secondary" disabled={Boolean(busy)} onClick={() => selectPath("workspace")}>{t.folder}</button>
             </Setting>
-          </div>
-          {view && <div className="settings-list update-setting">
-            <Setting icon={<Activity size={20} />} title={t.modelCheck} description={claudeEnabled ? t.turnOffToCheck : t.checkHint}>
+            {view && <Setting icon={<Activity size={20} />} title={t.modelCheck} description={claudeEnabled ? t.turnOffToCheck : t.checkHint}>
               <button type="button" className="secondary" disabled={launchDisabled || claudeEnabled} onClick={scanModels}>{t.checkModels}</button>
-            </Setting>
-          </div>}
+            </Setting>}
+          </section>
           <div className="settings-list update-setting">
             <Setting icon={<RefreshCw size={20} />} title={t.updates} description={t.updatesDescription}>
               <UpdateActions state={updates} disabled={Boolean(busy)} settings />
