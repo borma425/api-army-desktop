@@ -94,13 +94,21 @@ jobs:
       - name: Create the signed update manifest and publish
         run: |
           python3 - <<'PYTHON'
-          import json, os
+          import json, os, re
           from pathlib import Path
           from urllib.parse import quote
 
           directory = Path("release")
           tag = os.environ["RELEASE_TAG"]
           repo = os.environ["GH_REPO"]
+          for asset in sorted(directory.rglob("*")):
+              if asset.is_file():
+                  name = re.sub(r"[^a-zA-Z0-9._-]", ".", asset.name)
+                  if name != asset.name:
+                      destination = asset.with_name(name)
+                      if destination.exists():
+                          raise SystemExit(f"Duplicate release asset: {name}")
+                      asset.rename(destination)
           patterns = {"linux-x86_64": "*.AppImage", "windows-x86_64": "*-setup.exe"}
           platforms = {}
           for platform, pattern in patterns.items():
@@ -118,10 +126,20 @@ jobs:
           }, indent=2) + "\n")
           PYTHON
           mapfile -d '' assets < <(find release -type f -print0)
-          if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
-            test "$(gh release view "$RELEASE_TAG" --json isDraft --jq .isDraft)" = true
-            gh release upload "$RELEASE_TAG" "${assets[@]}" --clobber
-            gh release edit "$RELEASE_TAG" --draft=false --latest
-          else
-            gh release create "$RELEASE_TAG" "${assets[@]}" --verify-tag --title "API Army $RELEASE_TAG" --generate-notes --latest
+          if ! gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
+            gh release create "$RELEASE_TAG" --verify-tag --title "API Army $RELEASE_TAG" --generate-notes --draft
           fi
+          test "$(gh release view "$RELEASE_TAG" --json isDraft --jq .isDraft)" = true
+          gh release upload "$RELEASE_TAG" "${assets[@]}" --clobber
+          gh release view "$RELEASE_TAG" --json assets --jq '.assets[].url' > "$RUNNER_TEMP/api-army-release-urls"
+          python3 - "$RUNNER_TEMP/api-army-release-urls" <<'PYTHON'
+          import json, sys
+          from pathlib import Path
+
+          urls = set(Path(sys.argv[1]).read_text().splitlines())
+          manifest = json.loads(Path("release/latest.json").read_text())
+          missing = {entry["url"] for entry in manifest["platforms"].values()} - urls
+          if missing:
+              raise SystemExit("Missing updater assets: " + ", ".join(sorted(missing)))
+          PYTHON
+          gh release edit "$RELEASE_TAG" --draft=false --latest
