@@ -1,0 +1,127 @@
+name: Desktop release
+
+on:
+  workflow_dispatch:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: desktop-release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - host: ubuntu-22.04
+            args: --bundles deb,appimage
+          - host: windows-2022
+            args: --bundles nsis
+    runs-on: ${{ matrix.host }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+      - uses: dtolnay/rust-toolchain@stable
+      - if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libwebkit2gtk-4.1-dev libappindicator3-dev libdbus-1-dev librsvg2-dev patchelf
+      - run: npm ci
+      - run: node -e "const version = require('./src-tauri/tauri.conf.json').version; if (process.env.GITHUB_REF_TYPE === 'tag' && process.env.GITHUB_REF_NAME !== 'v' + version) throw new Error('Tag must match the app version')"
+      - run: cargo test --locked --manifest-path src-tauri/Cargo.toml
+      - name: Build signed installers
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+          APPIMAGE_EXTRACT_AND_RUN: "1"
+        run: npm run tauri -- build ${{ matrix.args }}
+      - if: runner.os == 'Windows'
+        name: Smoke test NSIS install
+        shell: pwsh
+        run: |
+          $installer = Get-ChildItem src-tauri/target/release/bundle/nsis -Filter *-setup.exe | Select-Object -First 1
+          if (!$installer) { throw 'NSIS installer is missing' }
+          $directory = Join-Path $env:RUNNER_TEMP 'API-Army-Smoke'
+          $setup = Start-Process $installer.FullName -ArgumentList @('/S', "/D=$directory") -PassThru -Wait
+          if ($setup.ExitCode -ne 0) { throw "The installer exited with code $($setup.ExitCode)" }
+          $app = Start-Process (Join-Path $directory 'api-army.exe') -PassThru
+          try {
+            $app.WaitForInputIdle(15000) | Out-Null
+            Start-Sleep -Seconds 4
+            $app.Refresh()
+            if ($app.HasExited -or !$app.MainWindowHandle) { throw 'API Army did not open a window' }
+          } finally {
+            if (!$app.HasExited) { Stop-Process -Id $app.Id }
+          }
+      - if: runner.os == 'Linux'
+        name: Verify Linux release files
+        run: |
+          dpkg-deb --info src-tauri/target/release/bundle/deb/*.deb
+          test -s "$(find src-tauri/target/release/bundle/appimage -name '*.AppImage.sig' -print -quit)"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: api-army-${{ runner.os }}
+          path: |
+            src-tauri/target/release/bundle/deb/*.deb
+            src-tauri/target/release/bundle/appimage/*.AppImage*
+            src-tauri/target/release/bundle/nsis/*-setup.exe*
+          if-no-files-found: error
+
+  publish:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      GH_REPO: ${{ github.repository }}
+      RELEASE_TAG: ${{ github.ref_name }}
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: api-army-*
+          merge-multiple: true
+          path: release
+      - name: Create the signed update manifest and publish
+        run: |
+          python3 - <<'PYTHON'
+          import json, os
+          from pathlib import Path
+          from urllib.parse import quote
+
+          directory = Path("release")
+          tag = os.environ["RELEASE_TAG"]
+          repo = os.environ["GH_REPO"]
+          patterns = {"linux-x86_64": "*.AppImage", "windows-x86_64": "*-setup.exe"}
+          platforms = {}
+          for platform, pattern in patterns.items():
+              asset, = directory.rglob(pattern)
+              signature = Path(str(asset) + ".sig").read_text().strip()
+              if not signature:
+                  raise SystemExit(f"Empty signature for {asset.name}")
+              platforms[platform] = {
+                  "url": f"https://github.com/{repo}/releases/download/{quote(tag)}/{quote(asset.name)}",
+                  "signature": signature,
+              }
+          (directory / "latest.json").write_text(json.dumps({
+              "version": tag.removeprefix("v"),
+              "platforms": platforms,
+          }, indent=2) + "\n")
+          PYTHON
+          mapfile -d '' assets < <(find release -type f -print0)
+          if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
+            test "$(gh release view "$RELEASE_TAG" --json isDraft --jq .isDraft)" = true
+            gh release upload "$RELEASE_TAG" "${assets[@]}" --clobber
+            gh release edit "$RELEASE_TAG" --draft=false --latest
+          else
+            gh release create "$RELEASE_TAG" "${assets[@]}" --verify-tag --title "API Army $RELEASE_TAG" --generate-notes --latest
+          fi

@@ -1,7 +1,9 @@
 mod army;
 mod bridge;
+mod claude;
 mod ide;
 mod protocol;
+mod updater;
 
 use std::{
     collections::BTreeMap,
@@ -13,7 +15,7 @@ use std::{
 
 use army::{Army, Failure, KeyStatus, Model, valid_key, verify_model};
 use bridge::{Bridge, Diagnostic, Journal, ModelRoute, Secret};
-use ide::{IdeStatus, Launch};
+use ide::{IdeStatus, Launch, StandardLaunch};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tauri::{Manager, State};
@@ -78,6 +80,13 @@ struct Session {
     connection: Option<Connection>,
     bridge: Option<Bridge>,
     stored_key: bool,
+}
+
+#[derive(Clone, Copy, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum Harness {
+    Antigravity,
+    Claude,
 }
 
 struct App {
@@ -323,6 +332,7 @@ async fn inspect_ide(app: State<'_, App>) -> Result<IdeStatus, Failure> {
 #[tauri::command]
 async fn open_ide(
     app: State<'_, App>,
+    harness: Harness,
     group: String,
     model: String,
     executable: Option<PathBuf>,
@@ -364,7 +374,7 @@ async fn open_ide(
     let root = app.root.clone();
     let selected = model.clone();
     tauri::async_runtime::spawn_blocking(move || {
-        ide::launch(Launch {
+        let options = Launch {
             home: &home,
             root: &root,
             executable,
@@ -373,7 +383,12 @@ async fn open_ide(
             token: &token,
             selected: &selected,
             models: &models,
-        })
+        };
+        ide::validate_workspace(options.workspace.as_deref())?;
+        match harness {
+            Harness::Antigravity => ide::launch(options),
+            Harness::Claude => claude::launch(options),
+        }
     })
     .await
     .map_err(|_| Failure::new("ide_launch_failed", 500))??;
@@ -383,6 +398,34 @@ async fn open_ide(
     }
     app.journal.record(&model, "session_started", None);
     Ok(())
+}
+
+#[tauri::command]
+async fn open_standard(
+    app: State<'_, App>,
+    harness: Harness,
+    executable: Option<PathBuf>,
+    workspace: Option<PathBuf>,
+) -> Result<(), Failure> {
+    {
+        let mut session = app.session.lock().await;
+        app.stop_bridge(&mut session);
+    }
+    let home = app.home.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        ide::validate_workspace(workspace.as_deref())?;
+        let options = StandardLaunch {
+            home: &home,
+            executable,
+            workspace,
+        };
+        match harness {
+            Harness::Antigravity => ide::open_standard(options),
+            Harness::Claude => claude::open_standard(options),
+        }
+    })
+    .await
+    .map_err(|_| Failure::new("ide_launch_failed", 500))?
 }
 
 #[tauri::command]
@@ -400,6 +443,7 @@ fn diagnostics(app: State<'_, App>) -> Vec<Diagnostic> {
 pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_updater::Builder::new().build())
         .setup(|app| {
             let home = app.path().home_dir()?;
             let root = app.path().app_data_dir()?;
@@ -411,6 +455,7 @@ pub fn run() {
                 home,
                 root,
             });
+            app.manage(updater::Updates::default());
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -421,8 +466,12 @@ pub fn run() {
             test_model,
             inspect_ide,
             open_ide,
+            open_standard,
             stop_ide,
-            diagnostics
+            diagnostics,
+            updater::check_update,
+            updater::apply_update,
+            updater::open_releases
         ])
         .build(tauri::generate_context!())
         .expect("API Army desktop setup")

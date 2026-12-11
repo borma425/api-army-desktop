@@ -1,6 +1,6 @@
 import { useId, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { Box, ChevronDown, Image, Layers3, Network } from "lucide-react";
-import type { Copy, Language } from "./copy";
+import type { Copy } from "./copy";
 import claude from "./providers/claude-64.png";
 import codex from "./providers/codex-64.png";
 import gemini from "./providers/gemini-64.png";
@@ -18,7 +18,6 @@ type GraphProps = {
   searching: boolean;
   disabled: boolean;
   t: Copy;
-  language: Language;
   numbers: Intl.NumberFormat;
   onSelect: (selection: ModelSelection) => void;
 };
@@ -65,16 +64,14 @@ function measureWires(graph: HTMLElement): Wire[] {
   if (!root || !layer) return [];
   const bounds = layer.getBoundingClientRect();
   const style = getComputedStyle(graph);
-  const rtl = style.direction === "rtl";
   const vertical = style.getPropertyValue("--graph-axis").trim() === "vertical";
   const wires: Wire[] = [];
 
   function connect(from: HTMLElement, to: HTMLElement, active: boolean) {
     const start = from.getBoundingClientRect();
     const end = to.getBoundingClientRect();
-    const startSide = rtl ? start.right : start.left;
-    const x1 = (vertical ? startSide + (rtl ? -14 : 14) : (rtl ? start.left : start.right)) - bounds.left;
-    const x2 = (rtl ? end.right : end.left) - bounds.left;
+    const x1 = (vertical ? start.left + 14 : start.right) - bounds.left;
+    const x2 = end.left - bounds.left;
     const y1 = (vertical ? start.bottom : start.top + start.height / 2) - bounds.top;
     const y2 = end.top + end.height / 2 - bounds.top;
     const middle = (x1 + x2) / 2;
@@ -100,7 +97,7 @@ function toggle(set: ReadonlySet<string>, key: string): Set<string> {
   return next;
 }
 
-function GroupGraph({ section, selection, searching, disabled, t, language, numbers, onSelect }: Omit<GraphProps, "models" | "groupFilter"> & { section: GraphGroup }) {
+function GroupGraph({ section, selection, searching, disabled, t, numbers, onSelect }: Omit<GraphProps, "models" | "groupFilter"> & { section: GraphGroup }) {
   const [collapsed, setCollapsed] = useState<Set<string>>(new Set());
   const [expanded, setExpanded] = useState<Set<string>>(new Set());
   const [wires, setWires] = useState<Wire[]>([]);
@@ -128,7 +125,7 @@ function GroupGraph({ section, selection, searching, disabled, t, language, numb
       observer.disconnect();
       cancelAnimationFrame(frame);
     };
-  }, [section, selectedId, searching, collapsed, expanded, language]);
+  }, [section, selectedId, searching, collapsed, expanded]);
 
   return <section className="graph-group" ref={canvas} aria-labelledby={heading}>
     <svg className="graph-wires" aria-hidden="true" focusable="false">

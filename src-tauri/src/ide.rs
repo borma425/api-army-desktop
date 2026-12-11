@@ -17,6 +17,7 @@ const MINIMUM: (u64, u64, u64) = (2, 1, 242);
 #[serde(rename_all = "camelCase")]
 pub struct IdeStatus {
     pub executable: Option<PathBuf>,
+    pub claude_executable: Option<PathBuf>,
     pub extension_version: Option<String>,
     pub extension_supported: bool,
 }
@@ -124,6 +125,7 @@ pub fn inspect(home: &Path) -> IdeStatus {
     let extension = find_extension(home);
     IdeStatus {
         executable: find_executable(home),
+        claude_executable: crate::claude::find(home),
         extension_supported: extension
             .as_ref()
             .is_some_and(|extension| extension.number >= MINIMUM),
@@ -143,24 +145,16 @@ pub struct Launch<'a> {
 }
 
 pub fn launch(options: Launch<'_>) -> Result<(), Failure> {
-    let executable = options
-        .executable
-        .or_else(|| find_executable(options.home))
-        .filter(|path| path.is_absolute() && path.is_file())
-        .ok_or_else(|| Failure::new("ide_missing", 404))?;
+    let executable = resolve_executable(
+        options.executable.clone(),
+        || find_executable(options.home),
+        "ide_missing",
+    )?;
     let extension =
         find_extension(options.home).ok_or_else(|| Failure::new("extension_missing", 404))?;
     if extension.number < MINIMUM {
         return Err(Failure::new("extension_update_required", 422));
     }
-    if options
-        .workspace
-        .as_ref()
-        .is_some_and(|path| !path.is_absolute() || !path.is_dir())
-    {
-        return Err(Failure::new("invalid_workspace", 422));
-    }
-
     let profile = options.root.join("antigravity");
     let user_data = profile.join("editor");
     let user_settings = user_data.join("User").join("settings.json");
@@ -171,50 +165,8 @@ pub fn launch(options: Launch<'_>) -> Result<(), Failure> {
     copy_extension(&extension.source, &extensions)
         .map_err(|_| Failure::new("profile_write_failed", 500))?;
 
-    let entries = options
-        .models
-        .iter()
-        .map(|route| {
-            let model = &route.model;
-            let compatibility = if model.owned_by != "anthropic" && !model.id.starts_with("claude-")
-            {
-                "Experimental"
-            } else if route.verified {
-                "Tools verified"
-            } else {
-                "Tools unverified"
-            };
-            let description = format!("API Army · {} · {compatibility}", route.group);
-            json!({"model":model.id, "label":model.id, "description":description})
-        })
-        .collect::<Vec<_>>();
-    let variables = [
-        ("ANTHROPIC_AUTH_TOKEN", options.token.to_owned()),
-        ("ANTHROPIC_BASE_URL", options.url.to_owned()),
-        ("ANTHROPIC_MODEL", options.selected.to_owned()),
-        ("ANTHROPIC_DEFAULT_OPUS_MODEL", options.selected.to_owned()),
-        (
-            "ANTHROPIC_DEFAULT_SONNET_MODEL",
-            options.selected.to_owned(),
-        ),
-        ("ANTHROPIC_DEFAULT_HAIKU_MODEL", options.selected.to_owned()),
-        ("ANTHROPIC_DEFAULT_FABLE_MODEL", options.selected.to_owned()),
-        ("ANTHROPIC_SMALL_FAST_MODEL", options.selected.to_owned()),
-        ("CLAUDE_CONFIG_DIR", claude.to_string_lossy().into_owned()),
-        ("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1".into()),
-        ("CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS", "1".into()),
-        ("DISABLE_AUTOUPDATER", "1".into()),
-        ("ENABLE_TOOL_SEARCH", "false".into()),
-    ];
-
-    write_json(
-        &claude.join("settings.json"),
-        &json!({
-            "model":options.selected,
-            "modelPicker":{"replaceBuiltInOptions":true, "options":entries}
-        }),
-    )
-    .map_err(|_| Failure::new("profile_write_failed", 500))?;
+    write_claude_settings(&options, &claude)?;
+    let variables = session_variables(&options, &claude);
     write_json(&user_settings, &json!({
         "claudeCode.disableLoginPrompt":true,
             "claudeCode.initialPermissionMode":"default",
@@ -237,27 +189,124 @@ pub fn launch(options: Launch<'_>) -> Result<(), Failure> {
                 .ok_or_else(|| Failure::new("profile_write_failed", 500))?,
         )
         .arg("--reuse-window")
-        .env_remove("ANTHROPIC_API_KEY")
-        .env_remove("CLAUDE_CODE_OAUTH_TOKEN")
-        .env_remove("CLAUDE_CODE_USE_BEDROCK")
-        .env_remove("CLAUDE_CODE_USE_VERTEX")
-        .env_remove("CLAUDE_CODE_USE_FOUNDRY")
-        .envs(variables)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
     if let Some(workspace) = options.workspace {
         command.arg(workspace);
     }
+    configure_session(&mut command, variables);
+    spawn(command, "ide_launch_failed")
+}
+
+pub fn open_standard(options: StandardLaunch<'_>) -> Result<(), Failure> {
+    let executable = resolve_executable(
+        options.executable,
+        || find_executable(options.home),
+        "ide_missing",
+    )?;
+    let mut command = Command::new(executable);
     command
-        .spawn()
-        .map(|mut child| {
-            std::thread::spawn(move || {
-                let _ = child.wait();
-            });
-        })
-        .map_err(|_| Failure::new("ide_launch_failed", 500))?;
+        .arg("--reuse-window")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    if let Some(workspace) = options.workspace {
+        command.arg(workspace);
+    }
+    spawn(command, "ide_launch_failed")
+}
+
+pub struct StandardLaunch<'a> {
+    pub home: &'a Path,
+    pub executable: Option<PathBuf>,
+    pub workspace: Option<PathBuf>,
+}
+
+pub fn resolve_executable(
+    executable: Option<PathBuf>,
+    detected: impl FnOnce() -> Option<PathBuf>,
+    missing: &str,
+) -> Result<PathBuf, Failure> {
+    executable
+        .or_else(detected)
+        .filter(|path| path.is_absolute() && path.is_file())
+        .ok_or_else(|| Failure::new(missing, 404))
+}
+
+pub fn validate_workspace(workspace: Option<&Path>) -> Result<(), Failure> {
+    if workspace.is_some_and(|path| !path.is_absolute() || !path.is_dir()) {
+        return Err(Failure::new("invalid_workspace", 422));
+    }
     Ok(())
+}
+
+pub fn spawn(mut command: Command, failure: &str) -> Result<(), Failure> {
+    let mut child = command.spawn().map_err(|_| Failure::new(failure, 500))?;
+    std::thread::spawn(move || {
+        let _ = child.wait();
+    });
+    Ok(())
+}
+
+pub fn configure_session(command: &mut Command, variables: [(&str, String); 13]) {
+    command
+        .env_remove("ANTHROPIC_API_KEY")
+        .env_remove("CLAUDE_CODE_OAUTH_TOKEN")
+        .env_remove("CLAUDE_CODE_USE_BEDROCK")
+        .env_remove("CLAUDE_CODE_USE_VERTEX")
+        .env_remove("CLAUDE_CODE_USE_FOUNDRY")
+        .envs(variables);
+}
+
+pub fn session_variables(options: &Launch<'_>, profile: &Path) -> [(&'static str, String); 13] {
+    [
+        ("ANTHROPIC_AUTH_TOKEN", options.token.to_owned()),
+        ("ANTHROPIC_BASE_URL", options.url.to_owned()),
+        ("ANTHROPIC_MODEL", options.selected.to_owned()),
+        ("ANTHROPIC_DEFAULT_OPUS_MODEL", options.selected.to_owned()),
+        (
+            "ANTHROPIC_DEFAULT_SONNET_MODEL",
+            options.selected.to_owned(),
+        ),
+        ("ANTHROPIC_DEFAULT_HAIKU_MODEL", options.selected.to_owned()),
+        ("ANTHROPIC_DEFAULT_FABLE_MODEL", options.selected.to_owned()),
+        ("ANTHROPIC_SMALL_FAST_MODEL", options.selected.to_owned()),
+        ("CLAUDE_CONFIG_DIR", profile.to_string_lossy().into_owned()),
+        ("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1".into()),
+        ("CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS", "1".into()),
+        ("DISABLE_AUTOUPDATER", "1".into()),
+        ("ENABLE_TOOL_SEARCH", "false".into()),
+    ]
+}
+
+pub fn write_claude_settings(options: &Launch<'_>, claude: &Path) -> Result<(), Failure> {
+    let entries = options
+        .models
+        .iter()
+        .map(|route| {
+            let model = &route.model;
+            let compatibility = if model.owned_by != "anthropic" && !model.id.starts_with("claude-")
+            {
+                "Experimental"
+            } else if route.verified {
+                "Tools verified"
+            } else {
+                "Tools unverified"
+            };
+            let description = format!("API Army · {} · {compatibility}", route.group);
+            json!({"model":model.id, "label":model.id, "description":description})
+        })
+        .collect::<Vec<_>>();
+
+    write_json(
+        &claude.join("settings.json"),
+        &json!({
+            "model":options.selected,
+            "modelPicker":{"replaceBuiltInOptions":true, "options":entries}
+        }),
+    )
+    .map_err(|_| Failure::new("profile_write_failed", 500))
 }
 
 pub fn write_json(path: &Path, contents: &Value) -> io::Result<()> {
@@ -312,5 +361,52 @@ pub fn clear_profile_token(root: &Path) {
     if let Some(variables) = profile["claudeCode.environmentVariables"].as_array_mut() {
         variables.retain(|entry| entry["name"] != "ANTHROPIC_AUTH_TOKEN");
         let _ = write_json(&settings, &profile);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn managed_claude_configuration_keeps_the_standard_profile_intact() {
+        let sandbox = tempfile::tempdir().unwrap();
+        let home = sandbox.path();
+        let standard = home.join(".claude/settings.json");
+        let original = json!({"model":"sonnet"});
+        write_json(&standard, &original).unwrap();
+        let managed = home.join("army/claude-cli");
+        let options = Launch {
+            home,
+            root: home,
+            executable: None,
+            workspace: None,
+            url: "http://127.0.0.1:8000",
+            token: "local-session-test",
+            selected: "openai/example",
+            models: &[],
+        };
+        write_claude_settings(&options, &managed).unwrap();
+        assert_eq!(
+            serde_json::from_slice::<Value>(&fs::read(&standard).unwrap()).unwrap(),
+            original
+        );
+        assert_eq!(
+            serde_json::from_slice::<Value>(&fs::read(managed.join("settings.json")).unwrap())
+                .unwrap()["model"],
+            "openai/example"
+        );
+        let mut command = Command::new("claude");
+        configure_session(&mut command, session_variables(&options, &managed));
+        assert!(
+            command.get_envs().any(
+                |(key, value)| key == "CLAUDE_CONFIG_DIR" && value == Some(managed.as_os_str())
+            )
+        );
+        assert!(
+            command
+                .get_envs()
+                .any(|(key, value)| key == "ANTHROPIC_API_KEY" && value.is_none())
+        );
     }
 }
