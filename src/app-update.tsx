@@ -8,6 +8,12 @@ type Progress =
   | { event: "installing" };
 
 const UPDATE_INTERVAL = 60 * 60 * 1000;
+const updateErrorMessages: Record<string, string> = {
+  update_approval_failed: "The package installer couldn’t finish. Approve the administrator prompt or install the package from Downloads.",
+  update_download_failed: "The update couldn’t be downloaded. Check your connection and try again.",
+  update_manual: "In-app installation is unavailable on this system. Open Downloads to install the signed package.",
+  update_verification_failed: "The update package couldn’t be verified. Open Downloads to check the release.",
+};
 
 export function useAppUpdate(onInstallFailure: () => void) {
   const [available, setAvailable] = useState<Available | null>(null);
@@ -57,22 +63,24 @@ export function useAppUpdate(onInstallFailure: () => void) {
     control.current?.focus();
   }
 
-  async function install() {
+  async function install(openDownloads = false) {
     if (!available || busy.current) return;
+    const downloadManually = openDownloads || !available.canInstall;
     busy.current = true;
     setStatus("");
-    setInstalling(true);
+    setInstalling(!downloadManually);
     try {
-      if (!available.canInstall) {
+      if (downloadManually) {
         await invoke("open_releases", { version: available.version });
         return;
       }
       const channel = new Channel<Progress>(setProgress);
       await invoke("apply_update", { version: available.version, progress: channel });
-    } catch {
-      setStatus(available.canInstall ? "The update couldn’t be installed. Try again."
-        : "Couldn’t open the release page.");
-      if (available.canInstall) onInstallFailure();
+    } catch (error) {
+      const code = error && typeof error === "object" && "code" in error ? String(error.code) : "";
+      setStatus(downloadManually ? "Couldn’t open the release page."
+        : updateErrorMessages[code] ?? "The update couldn’t be installed. Try again or open Downloads.");
+      if (!downloadManually) onInstallFailure();
     } finally {
       busy.current = false;
       setInstalling(false);
@@ -128,7 +136,7 @@ export function UpdateOffer({ state, disabled }: UpdateProps) {
       <span className="update-offer-icon" aria-hidden="true"><ArrowDownToLine size={20} /></span>
       <div>
         <h2 id="app-update-title" aria-live="polite">API Army v{available.version} is available</h2>
-        <p>{available.canInstall ? "Install the signed update and restart API Army." : "Open GitHub to download this release."}</p>
+        <p>{available.canInstall ? "Install the signed update and restart API Army." : "Download the signed package and install it with your system package manager."}</p>
       </div>
     </div>
     {notes && <div className="update-notes" aria-label="What’s new" role="region">
@@ -144,6 +152,8 @@ export function UpdateOffer({ state, disabled }: UpdateProps) {
     {status && <p className="update-status" role="status">{status}</p>}
     <div className="update-actions">
       <button className="secondary" type="button" disabled={checking || installing} onClick={later}>Later</button>
+      {status && available.canInstall && <button className="secondary" type="button"
+        disabled={checking || installing} onClick={() => void install(true)}>Open downloads</button>}
       <button className="primary" type="button" disabled={disabled || checking || installing} onClick={() => void install()}>
         {installing ? <LoaderCircle size={16} className="spin" aria-hidden="true" /> : <ArrowDownToLine size={16} aria-hidden="true" />}
         {available.canInstall ? "Install update" : "Open downloads"}

@@ -4,7 +4,7 @@ use serde::Serialize;
 #[cfg(target_os = "linux")]
 use tauri::utils::{config::BundleType, platform::bundle_type};
 use tauri::{AppHandle, State, ipc::Channel};
-use tauri_plugin_updater::{Update, UpdaterExt};
+use tauri_plugin_updater::{Error as UpdaterError, Update, UpdaterExt};
 use tokio::sync::Mutex;
 
 use crate::{App, army::Failure, ide};
@@ -32,7 +32,10 @@ pub enum Progress {
 fn can_install() -> bool {
     #[cfg(target_os = "linux")]
     {
-        matches!(bundle_type(), Some(BundleType::Deb)) || std::env::var_os("APPIMAGE").is_some()
+        match bundle_type() {
+            Some(BundleType::Deb) => std::path::Path::new("/usr/bin/pkexec").is_file(),
+            _ => std::env::var_os("APPIMAGE").is_some(),
+        }
     }
     #[cfg(not(target_os = "linux"))]
     {
@@ -74,10 +77,12 @@ pub async fn apply_update(
         return Err(Failure::new("update_manual", 422));
     }
     let pending = updates.0.lock().await;
-    let update = pending
+    let mut update = pending
         .as_ref()
         .filter(|update| update.version == version)
+        .cloned()
         .ok_or_else(|| Failure::new("update_check_failed", 409))?;
+    update.timeout = Some(Duration::from_secs(300));
     let mut received = 0usize;
     let mut reported = 0usize;
     let bytes = update
@@ -95,16 +100,29 @@ pub async fn apply_update(
             || {},
         )
         .await
-        .map_err(|_| Failure::new("update_install_failed", 502))?;
+        .map_err(|error| match error {
+            UpdaterError::Minisign(_)
+            | UpdaterError::Base64(_)
+            | UpdaterError::SignatureUtf8(_)
+            | UpdaterError::SignedVersionMismatch { .. }
+            | UpdaterError::MissingSignedVersion => Failure::new("update_verification_failed", 422),
+            _ => Failure::new("update_download_failed", 502),
+        })?;
 
     let _ = progress.send(Progress::Installing);
     {
         let mut session = app.session.lock().await;
         app.stop_integrations(&mut session)?;
     }
-    update
-        .install(bytes)
-        .map_err(|_| Failure::new("update_install_failed", 502))?;
+    tauri::async_runtime::spawn_blocking(move || update.install(bytes))
+        .await
+        .map_err(|_| Failure::new("update_install_failed", 502))?
+        .map_err(|error| match error {
+            UpdaterError::AuthenticationFailed | UpdaterError::PackageInstallFailed => {
+                Failure::new("update_approval_failed", 403)
+            }
+            _ => Failure::new("update_install_failed", 502),
+        })?;
     handle.restart();
 }
 

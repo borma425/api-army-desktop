@@ -65,6 +65,7 @@ jobs:
         name: Verify Linux release files
         run: |
           dpkg-deb --info src-tauri/target/release/bundle/deb/*.deb
+          dpkg-deb -f src-tauri/target/release/bundle/deb/*.deb Recommends | grep -F 'pkexec | policykit-1'
           test -s "$(find src-tauri/target/release/bundle/deb -name '*.deb.sig' -print -quit)"
           test -s "$(find src-tauri/target/release/bundle/appimage -name '*.AppImage.sig' -print -quit)"
       - uses: actions/upload-artifact@v4
