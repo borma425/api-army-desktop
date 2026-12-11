@@ -1,6 +1,8 @@
 use std::{process::Command, time::Duration};
 
 use serde::Serialize;
+#[cfg(target_os = "linux")]
+use tauri::utils::{config::BundleType, platform::bundle_type};
 use tauri::{AppHandle, State, ipc::Channel};
 use tauri_plugin_updater::{Update, UpdaterExt};
 use tokio::sync::Mutex;
@@ -27,8 +29,14 @@ pub enum Progress {
 }
 
 fn can_install() -> bool {
-    cfg!(any(windows, target_os = "macos"))
-        || (cfg!(target_os = "linux") && std::env::var_os("APPIMAGE").is_some())
+    #[cfg(target_os = "linux")]
+    {
+        matches!(bundle_type(), Some(BundleType::Deb)) || std::env::var_os("APPIMAGE").is_some()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        cfg!(any(windows, target_os = "macos"))
+    }
 }
 
 #[tauri::command]

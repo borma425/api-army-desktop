@@ -11,7 +11,7 @@ API Army is an open-source desktop connector for Borminto. It routes Claude Code
 
 ## Updates
 
-API Army checks for updates at startup and while it runs. Select **Update to** to install a signed update and restart from Windows NSIS or Linux AppImage. Linux Debian packages show a download button for the next package. Release builds and their signed update manifest are published through GitHub Releases.
+API Army checks for updates at startup and while it runs. Select **Update to** to install a signed update and restart from Windows NSIS, Linux AppImage, or Linux Debian packages beginning with version 0.2.2. Debian installs may request administrator approval. Release builds and their signed update manifest are published through GitHub Releases.
 
 The compatibility check makes two short requests through your key. Models from outside the Claude family are labeled experimental. The selected group takes precedence for shared model IDs, then the first group by API name. The API currently sends its text after the upstream answer finishes. The connector supports text and client tool calls and has its own MIT license. Claude Code, Antigravity, and the API service have their own licensing and access requirements.
 

@@ -81,7 +81,7 @@ export const copy = {
   folder: "Choose folder",
   clearFolder: "Remove folder",
   updates: "App updates",
-  updatesDescription: "Updates are checked automatically. AppImage and Windows installers update in the app.",
+  updatesDescription: "The app checks for updates automatically. Debian installs may ask for your system password.",
   usage: "Key usage",
   usageDescription: "Measured at this key’s scope.",
   used: "Tokens used this month",
