@@ -39,7 +39,7 @@ type Page = "models" | "integration" | "diagnostics";
 type Action = "restore" | "connect" | "refresh" | "scan" | "toggle" | "open" | "disconnect" | "ide" | "log";
 type CheckProgress = { tested: number; total: number };
 
-const CHECK_MAX_AGE = 24 * 60 * 60 * 1000;
+const CATALOG_SYNC_INTERVAL = 15 * 60 * 1000;
 
 function failure(value: unknown): Failure {
   if (typeof value === "object" && value && "code" in value && typeof value.code === "string") {
@@ -163,6 +163,7 @@ function App() {
   const [claudeExecutable, setClaudeExecutable] = useState<string | null>(null);
   const [workspace, setWorkspace] = useState<string | null>(null);
   const [claudeEnabled, setClaudeEnabled] = useState(false);
+  const scanInFlight = useRef(false);
   const [checkProgress, setCheckProgress] = useState<CheckProgress | null>(null);
   const [usageRequested, setUsageRequested] = useState(false);
   const [entries, setEntries] = useState<Diagnostic[]>([]);
@@ -273,28 +274,51 @@ function App() {
     });
   }
 
-  async function checkModels() {
+  async function checkModels(force: boolean) {
     const progress = new Channel<CheckProgress>(setCheckProgress);
     try {
-      const next = await invoke<View>("check_models", { progress });
+      const next = await invoke<View>("check_models", { progress, force });
       setView(next);
-      setGroup(next.key.group ?? "");
-      setSelected(null);
+      setGroup((current) => next.key.group ?? current);
       return next;
     } finally {
       setCheckProgress(null);
+      setClaudeEnabled(await invoke<boolean>("claude_enabled").catch(() => claudeEnabled));
     }
   }
 
+  useEffect(() => {
+    if (!claudeEnabled) return;
+    let active = true;
+    async function sync() {
+      if (scanInFlight.current) return;
+      scanInFlight.current = true;
+      try {
+        const next = await invoke<View>("sync_catalog");
+        if (active) setView(next);
+      } catch {
+        const enabled = await invoke<boolean>("claude_enabled").catch(() => true);
+        if (active) setClaudeEnabled(enabled);
+      } finally {
+        scanInFlight.current = false;
+      }
+    }
+    const timer = window.setInterval(() => void sync(), CATALOG_SYNC_INTERVAL);
+    return () => {
+      active = false;
+      window.clearInterval(timer);
+    };
+  }, [claudeEnabled]);
+
   function scanModels() {
-    void run("scan", checkModels, () => setNotice("scanComplete"));
+    void run("scan", () => checkModels(true), () => setNotice("scanComplete"));
   }
 
   function toggleClaude() {
     if (!view) return;
     void run("toggle", async () => {
-      if (!claudeEnabled && Date.now() - view.checkedAt * 1000 >= CHECK_MAX_AGE) {
-        await checkModels();
+      if (!claudeEnabled) {
+        await checkModels(false);
       }
       return invoke<boolean>("set_claude_enabled", {
         enabled: !claudeEnabled,
@@ -308,14 +332,7 @@ function App() {
   }
 
   function refreshCatalog() {
-    void run("refresh", async () => {
-      const next = await invoke<View>("refresh");
-      setClaudeEnabled(await invoke<boolean>("claude_enabled"));
-      return next;
-    }, (next) => {
-      setView(next);
-      setGroup(next.key.group ?? "");
-    });
+    void run("refresh", () => checkModels(false), () => setNotice("catalogSynced"));
   }
 
   function openClient(harness: Harness) {
@@ -447,7 +464,7 @@ function App() {
                   <Search size={24} aria-hidden="true" />
                   <strong>{compatible.length ? t.noModels : t.noCompatible}</strong>
                   <p>{compatible.length ? t.searchHint : view.checkedAt ? t.noCompatibleHint : t.checkHint}</p>
-                  {!compatible.length && <button className="secondary" type="button" onClick={scanModels} disabled={launchDisabled || claudeEnabled}>
+                  {!compatible.length && <button className="secondary" type="button" onClick={scanModels} disabled={launchDisabled}>
                     <Activity size={16} aria-hidden="true" />{t.checkModels}
                   </button>}
                 </div>}
@@ -500,8 +517,8 @@ function App() {
               {workspace && <button type="button" className="text-button" onClick={() => setWorkspace(null)}>{t.clearFolder}</button>}
               <button type="button" className="secondary" disabled={Boolean(busy)} onClick={() => selectPath("workspace")}>{t.folder}</button>
             </Setting>
-            {view && <Setting icon={<Activity size={20} />} title={t.modelCheck} description={claudeEnabled ? t.turnOffToCheck : t.checkHint}>
-              <button type="button" className="secondary" disabled={launchDisabled || claudeEnabled} onClick={scanModels}>{t.checkModels}</button>
+            {view && <Setting icon={<Activity size={20} />} title={t.modelCheck} description={claudeEnabled ? t.autoCheckHint : t.checkHint}>
+              <button type="button" className="secondary" disabled={launchDisabled} onClick={scanModels}>{t.checkModels}</button>
             </Setting>}
           </section>
           <div className="settings-list update-setting">

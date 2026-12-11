@@ -11,7 +11,11 @@ use jsonc_parser::{
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use crate::{army::Failure, bridge::Bridge, ide};
+use crate::{
+    army::Failure,
+    bridge::{Bridge, ModelRoute},
+    ide,
+};
 
 const EDITOR_ENV: &str = "claudeCode.environmentVariables";
 
@@ -21,6 +25,8 @@ struct Edit {
     name: String,
     before: Option<Value>,
     after: Value,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    previous_after: Option<Value>,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -75,6 +81,65 @@ impl ClaudeProfile {
         Ok(profile)
     }
 
+    pub fn update_models(&self, routes: &[ModelRoute]) -> Result<(), Failure> {
+        self.write_models(routes).map_err(|_| write_error())
+    }
+
+    fn write_models(&self, routes: &[ModelRoute]) -> io::Result<()> {
+        let journal = read(&self.recovery)?.ok_or_else(invalid_settings)?;
+        let mut files: Vec<FileEdit> = serde_json::from_str(&journal)?;
+        let file = files.first_mut().ok_or_else(invalid_settings)?;
+        let current = read(&file.path)?.ok_or_else(invalid_settings)?;
+        let settings = parse(&current)?;
+        let selected = settings["model"]
+            .as_str()
+            .filter(|model| routes.iter().any(|route| route.model.id == *model))
+            .or_else(|| routes.first().map(|route| route.model.id.as_str()));
+        let mut requested = Vec::from(picker_settings(routes));
+        if let Some(selected) = selected {
+            requested.extend(default_settings(selected));
+        }
+        let updated = prepare_file(&file.path, requested)?;
+        if updated.entries.is_empty() {
+            return Ok(());
+        }
+        if updated.before.as_deref() != Some(&current) {
+            return Err(io::Error::other("Claude Code settings changed"));
+        }
+        for edit in updated.entries {
+            if let Some(owned) = file
+                .entries
+                .iter_mut()
+                .find(|owned| owned.parent == edit.parent && owned.name == edit.name)
+            {
+                let current = owned.parent.as_ref().map_or_else(
+                    || settings.get(&owned.name),
+                    |parent| {
+                        settings
+                            .get(parent)
+                            .and_then(|value| value.get(&owned.name))
+                    },
+                );
+                if current == Some(&owned.after) {
+                    owned.previous_after = Some(owned.after.clone());
+                }
+                owned.after = edit.after;
+            } else {
+                file.entries.push(edit);
+            }
+        }
+        file.after = if file.after == current {
+            updated.after.clone()
+        } else {
+            String::new()
+        };
+        ide::write_json(&self.recovery, &serde_json::to_value(&files)?)?;
+        if read(&updated.path)?.as_deref() != Some(&current) {
+            return Err(io::Error::other("Claude Code settings changed"));
+        }
+        ide::write_file(&updated.path, &updated.after)
+    }
+
     pub fn deactivate(&self) -> Result<(), Failure> {
         restore(&self.recovery).map_err(|_| restore_error())
     }
@@ -124,11 +189,6 @@ fn prepare(
     let mut env = vec![
         ("ANTHROPIC_BASE_URL", bridge.url.as_str()),
         ("ANTHROPIC_AUTH_TOKEN", bridge.token.as_str()),
-        ("ANTHROPIC_DEFAULT_OPUS_MODEL", selected),
-        ("ANTHROPIC_DEFAULT_SONNET_MODEL", selected),
-        ("ANTHROPIC_DEFAULT_HAIKU_MODEL", selected),
-        ("ANTHROPIC_DEFAULT_FABLE_MODEL", selected),
-        ("ANTHROPIC_SMALL_FAST_MODEL", selected),
         ("CLAUDE_CODE_USE_BEDROCK", "0"),
         ("CLAUDE_CODE_USE_VERTEX", "0"),
         ("CLAUDE_CODE_USE_FOUNDRY", "0"),
@@ -140,31 +200,13 @@ fn prepare(
         ("ENABLE_TOOL_SEARCH", "false"),
     ];
     env.sort_unstable_by_key(|(name, _)| *name);
-    let menu: Vec<_> = bridge
-        .models
-        .iter()
-        .map(|route| {
-            json!({
-                "model":route.model.id, "label":route.model.id,
-                "description":format!("API Army · {}", route.group)
-            })
-        })
-        .collect();
-    let models: Vec<_> = bridge.models.iter().map(|route| &route.model.id).collect();
     let mut requested: Vec<_> = env
         .iter()
         .map(|(name, value)| (Some("env"), *name, json!(value)))
         .collect();
     requested.push((Some("env"), "ANTHROPIC_MODEL", json!("")));
-    requested.extend([
-        (None, "model", json!(selected)),
-        (None, "availableModels", json!(models)),
-        (
-            None,
-            "modelPicker",
-            json!({"replaceBuiltInOptions":true, "options":menu}),
-        ),
-    ]);
+    requested.extend(default_settings(selected));
+    requested.extend(picker_settings(&bridge.models()));
     let claude = home.join(".claude/settings.json");
     let mut files = vec![prepare_file(&claude, requested)?];
     for (extension_home, name) in [
@@ -208,6 +250,50 @@ fn prepare(
         )?);
     }
     Ok(files)
+}
+
+fn default_settings(selected: &str) -> [(Option<&'static str>, &'static str, Value); 6] {
+    [
+        (None, "model", json!(selected)),
+        (Some("env"), "ANTHROPIC_DEFAULT_OPUS_MODEL", json!(selected)),
+        (
+            Some("env"),
+            "ANTHROPIC_DEFAULT_SONNET_MODEL",
+            json!(selected),
+        ),
+        (
+            Some("env"),
+            "ANTHROPIC_DEFAULT_HAIKU_MODEL",
+            json!(selected),
+        ),
+        (
+            Some("env"),
+            "ANTHROPIC_DEFAULT_FABLE_MODEL",
+            json!(selected),
+        ),
+        (Some("env"), "ANTHROPIC_SMALL_FAST_MODEL", json!(selected)),
+    ]
+}
+
+fn picker_settings(routes: &[ModelRoute]) -> [(Option<&'static str>, &'static str, Value); 2] {
+    let menu: Vec<_> = routes
+        .iter()
+        .map(|route| {
+            json!({
+                "model":route.model.id, "label":route.model.id,
+                "description":format!("API Army · {}", route.group)
+            })
+        })
+        .collect();
+    let models: Vec<_> = routes.iter().map(|route| &route.model.id).collect();
+    [
+        (None, "availableModels", json!(models)),
+        (
+            None,
+            "modelPicker",
+            json!({"replaceBuiltInOptions":true, "options":menu}),
+        ),
+    ]
 }
 
 fn array<'a>(settings: &'a Value, key: &str) -> io::Result<&'a [Value]> {
@@ -256,6 +342,7 @@ fn prepare_file(path: &Path, requested: Vec<(Option<&str>, &str, Value)>) -> io:
             name: name.into(),
             before: original.cloned(),
             after,
+            previous_after: None,
         });
     }
     Ok(FileEdit {
@@ -358,7 +445,13 @@ fn restore_edits(file: &FileEdit, source: &str) -> io::Result<()> {
                     .find(|field| field.name == "availableModels")
                     .and_then(|field| field.after.as_array())
                     .is_some_and(|models| current.is_some_and(|value| models.contains(value)));
-            if current == Some(&entry.after) || selected_from_menu {
+            if current == Some(&entry.after)
+                || entry
+                    .previous_after
+                    .as_ref()
+                    .is_some_and(|previous| current == Some(previous))
+                || selected_from_menu
+            {
                 set(&object, &entry.name, entry.before.as_ref());
             } else if entry.name == EDITOR_ENV
                 && let Some(current) = current.and_then(Value::as_array)
@@ -414,6 +507,52 @@ fn restore_editor_env(entry: &Edit, current: &[Value]) -> Vec<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Arc;
+
+    #[tokio::test]
+    async fn updates_picker_without_replacing_the_gateway_or_original_user_settings() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path();
+        let settings = home.join(".claude/settings.json");
+        let original = "{\n  // User's preference\n  \"model\": \"sonnet\"\n}\n";
+        ide::write_file(&settings, original).unwrap();
+        let route = |id: &str| ModelRoute {
+            model: serde_json::from_value(json!({
+                "id":id, "owned_by":id.split('/').next().unwrap(),
+                "output_modalities":["text"], "groups":["one"]
+            }))
+            .unwrap(),
+            group: "one".into(),
+        };
+        let bridge = Bridge::start(
+            crate::army::Army::for_test("http://127.0.0.1:1/api/v1/".parse().unwrap()),
+            Arc::new(zeroize::Zeroizing::new("test".into())),
+            crate::bridge::Journal::default(),
+            vec![route("old/model")],
+        )
+        .await
+        .unwrap();
+        let profile = ClaudeProfile::activate(home, home, home, &bridge, "old/model").unwrap();
+        let mut current = parse(&fs::read_to_string(&settings).unwrap()).unwrap();
+        current["theme"] = json!("dark");
+        ide::write_json(&settings, &current).unwrap();
+        profile
+            .update_models(&[route("google/gemini"), route("new-source/model")])
+            .unwrap();
+        let updated = parse(&fs::read_to_string(&settings).unwrap()).unwrap();
+        assert_eq!(updated["model"], "google/gemini");
+        assert_eq!(
+            updated["availableModels"],
+            json!(["google/gemini", "new-source/model"])
+        );
+        assert_eq!(updated["env"]["ANTHROPIC_BASE_URL"], bridge.url);
+        assert_eq!(updated["theme"], "dark");
+        profile.deactivate().unwrap();
+        assert_eq!(
+            parse(&fs::read_to_string(&settings).unwrap()).unwrap(),
+            json!({"model":"sonnet","theme":"dark"})
+        );
+    }
 
     #[test]
     fn restores_owned_settings_and_keeps_comments_and_concurrent_user_edits() {

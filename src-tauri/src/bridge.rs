@@ -78,14 +78,14 @@ struct BridgeState {
     journal: Journal,
     token: Secret,
     authority: String,
-    models: Vec<ModelRoute>,
+    models: watch::Receiver<Vec<ModelRoute>>,
     stopped: watch::Receiver<bool>,
 }
 
 pub struct Bridge {
     pub url: String,
     pub token: Secret,
-    pub models: Vec<ModelRoute>,
+    models: watch::Sender<Vec<ModelRoute>>,
     task: JoinHandle<()>,
     stop: watch::Sender<bool>,
 }
@@ -110,13 +110,14 @@ impl Bridge {
             uuid::Uuid::new_v4().simple()
         )));
         let (stop, stopped) = watch::channel(false);
+        let (models, current_models) = watch::channel(models);
         let state = BridgeState {
             army,
             secret,
             journal,
             token: token.clone(),
             authority: authority.clone(),
-            models: models.clone(),
+            models: current_models,
             stopped,
         };
 
@@ -137,6 +138,14 @@ impl Bridge {
             task,
             stop,
         })
+    }
+
+    pub fn models(&self) -> Vec<ModelRoute> {
+        self.models.borrow().clone()
+    }
+
+    pub fn set_models(&self, models: Vec<ModelRoute>) {
+        self.models.send_replace(models);
     }
 }
 
@@ -184,6 +193,7 @@ async fn list_models(State(state): State<BridgeState>, headers: HeaderMap) -> Re
     }
     let items = state
         .models
+        .borrow()
         .iter()
         .map(|route| model_data(&route.model))
         .collect::<Vec<_>>();
@@ -202,7 +212,12 @@ async fn find_model(
     if !authorized(&headers, &state) {
         return failure_response(Failure::new("invalid_local_token", 401));
     }
-    match state.models.iter().find(|route| route.model.id == id) {
+    match state
+        .models
+        .borrow()
+        .iter()
+        .find(|route| route.model.id == id)
+    {
         Some(route) => Json(model_data(&route.model)).into_response(),
         None => failure_response(Failure::new("model_unavailable", 404)),
     }
@@ -223,17 +238,19 @@ async fn messages(
         }
         Err(_) => return failure_response(Failure::new("invalid_request", 400)),
     };
-    let Some(route) = state
+    let group = state
         .models
+        .borrow()
         .iter()
         .find(|route| route.model.id == request.model)
-    else {
+        .map(|route| route.group.clone());
+    let Some(group) = group else {
         return failure_response(Failure::new("model_unavailable", 404));
     };
     let mut stopped = state.stopped.clone();
     let result = tokio::select! {
         _ = stopped.wait_for(|stopped| *stopped) => Err(Failure::new("local_connection_closed", 503)),
-        result = forward(&state, &request, &route.group) => result,
+        result = forward(&state, &request, &group) => result,
     };
 
     match result {
@@ -431,6 +448,32 @@ mod tests {
             assert_eq!(journal.read()[0].request_id.as_deref(), Some("qa-reply"));
         }
 
+        let openai = bridge
+            .models()
+            .into_iter()
+            .find(|route| route.group == "qa-chatgpt")
+            .unwrap();
+        bridge.set_models(vec![openai]);
+        let refreshed: Value = client
+            .get(&list)
+            .bearer_auth(bridge.token.as_str())
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(refreshed["data"].as_array().unwrap().len(), 1);
+        assert_eq!(refreshed["data"][0]["id"], "openai/qa-model");
+        request["model"] = json!("anthropic/qa-model");
+        let removed = client
+            .post(&endpoint)
+            .bearer_auth(bridge.token.as_str())
+            .json(&request)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(removed.status(), 404);
         drop(bridge);
         server.abort();
     }

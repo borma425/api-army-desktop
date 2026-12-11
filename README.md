@@ -10,7 +10,7 @@ API Army is an open-source desktop connector for Borminto. It routes Claude Code
 4. Open Claude Code normally in a new terminal session or reopen Claude Code in Antigravity. Use the Claude Code model picker to switch among the verified models.
 5. Keep API Army open while using the connection. Turn **Claude Code** off to restore your original settings, then start a new Claude Code session. Your sign-in and conversation data stay in their normal profile.
 
-The switch applies to the current user’s default Claude Code configuration and the supported editors' default profiles. Managed policy and custom profiles can supply their own settings. The check uses requests from your key's allowance.
+The switch applies to the current user’s default Claude Code configuration and the supported editors' default profiles. Managed policy and custom profiles can supply their own settings. While Claude Code is on, API Army checks for catalog changes every 15 minutes. It probes new models and retries models when due, using requests from your key’s allowance. Existing Claude Code windows may need to reopen the model picker or start a new session to see updated options.
 
 ## Updates
 
