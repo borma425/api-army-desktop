@@ -10,7 +10,7 @@ import {
 import "@fontsource-variable/manrope";
 import { copy, failureCopy, type Copy } from "./copy";
 import { ModelGraph, type Model, type ModelSelection } from "./model-graph";
-import { UpdateActions, useAppUpdate } from "./app-update";
+import { UpdateControl, UpdateOffer, useAppUpdate } from "./app-update";
 import mark from "./mark.svg";
 import claudeIcon from "./providers/claude-64.png";
 import codexIcon from "./providers/codex-64.png";
@@ -34,7 +34,7 @@ type View = { key: KeyStatus; models: Model[]; verified: Record<string, string[]
 type Appearance = "unavailable" | "mixed" | "default" | "new" | "classic";
 type Failure = { code: string; status: number; retryAfter?: number; requestId?: string };
 type Diagnostic = { at: string; model: string; code: string; requestId: string | null };
-type Page = "models" | "integration" | "diagnostics";
+type Page = "models" | "integration" | "logs";
 type Integration = "claude" | "codex";
 type UsageRow = { client: string; model: string; requests: number; input: number; output: number; cached: number; cacheWrite: number; estimatedUsd: number | null; unpricedRequests: number };
 type Action = "restore" | "connect" | "refresh" | "scan" | Integration | "appearance" | "disconnect" | "log";
@@ -168,7 +168,13 @@ function App() {
   const [usageRequested, setUsageRequested] = useState(false);
   const [entries, setEntries] = useState<Diagnostic[]>([]);
   const t = copy;
-  const updates = useAppUpdate();
+  function refreshIntegrationStatus() {
+    return Promise.all([
+      invoke<boolean>("claude_enabled").then(setClaudeEnabled, () => undefined),
+      invoke<boolean>("codex_enabled").then(setCodexEnabled, () => undefined),
+    ]);
+  }
+  const updates = useAppUpdate(() => void refreshIntegrationStatus());
 
 
   useEffect(() => {
@@ -241,7 +247,7 @@ function App() {
     setPage(next);
     setError(null);
     setNotice(null);
-    if (next === "diagnostics" && !busy) {
+    if (next === "logs" && !busy) {
       void run("log", () => invoke<Diagnostic[]>("diagnostics"), setEntries);
     }
   }
@@ -282,10 +288,7 @@ function App() {
       return next;
     } finally {
       setCheckProgress(null);
-      await Promise.all([
-        invoke<boolean>("claude_enabled").then(setClaudeEnabled, () => undefined),
-        invoke<boolean>("codex_enabled").then(setCodexEnabled, () => undefined),
-      ]);
+      await refreshIntegrationStatus();
     }
   }
 
@@ -383,7 +386,7 @@ function App() {
         {([
           ["models", Layers3],
           ["integration", Link2],
-          ["diagnostics", Activity],
+          ["logs", Activity],
         ] as const).map(([id, Icon]) =>
           <button key={id} className={page === id ? "current" : ""} aria-current={page === id ? "page" : undefined} onClick={() => go(id)}>
             <Icon size={18} aria-hidden="true" /><span>{t[id]}</span>
@@ -391,6 +394,7 @@ function App() {
         )}
       </nav>
       <div className="workbench-actions">
+        <UpdateControl state={updates} disabled={Boolean(busy)} />
         <span className={"connection " + (view ? "up" : "")} role="status">
           <span />{view ? t.live : busy === "restore" ? t.restoring : t.offline}
         </span>
@@ -398,7 +402,7 @@ function App() {
     </header>
       <main className="content" id="content" tabIndex={-1}>
         {statusBanner()}
-        {updates.available && <div className="update-bar"><UpdateActions state={updates} disabled={Boolean(busy)} /></div>}
+        <UpdateOffer state={updates} disabled={Boolean(busy)} />
         {checkProgress && <div className="check-progress" role="status">
           <Activity size={18} aria-hidden="true" />
           <span>{t.checking} <bdi>{numbers.format(checkProgress.tested)} / {numbers.format(checkProgress.total)}</bdi></span>
@@ -420,7 +424,7 @@ function App() {
               </div>
               <p id="key-hint" className="hint">{t.keyHint}</p>
               <label className="checkbox"><input type="checkbox" checked={remember} onChange={(event) => setRemember(event.currentTarget.checked)} />{t.remember}</label>
-              <button className="primary connect-button" type="submit" disabled={Boolean(busy) || !key.trim()}>
+              <button className="primary connect-button" type="submit" disabled={controlsDisabled || !key.trim()}>
                 {busy === "connect" ? <LoaderCircle className="spin" size={17} /> : <Plug size={17} aria-hidden="true" />}
                 {busy === "connect" ? t.connecting : t.connect}<ArrowRight className="edge-arrow" size={17} aria-hidden="true" />
               </button>
@@ -447,8 +451,13 @@ function App() {
                 <div><dt>{t.groupCount}</dt><dd>{numbers.format(groups.length)}</dd></div>
                 <div><dt>{t.models}</dt><dd>{numbers.format(compatible.length)}</dd></div>
               </dl>
-              <button type="button" className="secondary compact" onClick={refreshCatalog} disabled={Boolean(busy)}>
-                <RefreshCw size={16} className={busy === "refresh" ? "spin" : ""} aria-hidden="true" />{t.refresh}
+              <button type="button" className="secondary compact" onClick={scanModels} disabled={controlsDisabled} title={t.checkHint}>
+                {busy === "scan" ? <LoaderCircle size={16} className="spin" aria-hidden="true" /> : <Activity size={16} aria-hidden="true" />}
+                {t.checkModels}
+              </button>
+              <button type="button" className="secondary compact catalog-refresh" onClick={refreshCatalog}
+                disabled={controlsDisabled} aria-label={t.refresh} title={t.refresh}>
+                <RefreshCw size={16} className={busy === "refresh" ? "spin" : ""} aria-hidden="true" />
               </button>
             </div>
           </header>
@@ -466,9 +475,6 @@ function App() {
                   <Search size={24} aria-hidden="true" />
                   <strong>{compatible.length ? t.noModels : t.noCompatible}</strong>
                   <p>{compatible.length ? t.searchHint : view.checkedAt ? t.noCompatibleHint : t.checkHint}</p>
-                  {!compatible.length && <button className="secondary" type="button" onClick={scanModels} disabled={controlsDisabled}>
-                    <Activity size={16} aria-hidden="true" />{t.checkModels}
-                  </button>}
                 </div>}
             </section>
             {model && <section className="selection highlight" aria-label={t.selection}>
@@ -517,32 +523,26 @@ function App() {
                 <option value="classic">{t.appearanceClassic}</option>
               </select>
             </Setting>}
-            {view && <Setting icon={<Activity size={20} />} title={t.modelCheck} description={integrationEnabled ? t.autoCheckHint : t.checkHint}>
-              <button type="button" className="secondary" disabled={controlsDisabled} onClick={scanModels}>{t.checkModels}</button>
-            </Setting>}
-            <Setting icon={<RefreshCw size={20} />} title={t.updates} description={t.updatesDescription}>
-              <UpdateActions state={updates} disabled={Boolean(busy)} settings />
-            </Setting>
             {view && <Setting icon={<LockKeyhole size={20} />} title={t.storage} description={view.remembered ? t.stored : t.memory}>
-              <button className="secondary disconnect" type="button" disabled={Boolean(busy)} onClick={disconnect}>{t.disconnect}</button>
+              <button className="secondary disconnect" type="button" disabled={controlsDisabled} onClick={disconnect}>{t.disconnect}</button>
             </Setting>}
           </details>
         </div>}
 
-        {page === "diagnostics" && <>
+        {page === "logs" && <>
           <div className="page-heading">
-            <div><h1>{t.diagnosisTitle}</h1><p className="intro">{t.diagnosisBody}</p></div>
+            <div><h1>{t.logs}</h1><p className="intro">{t.logsBody}</p></div>
             <button type="button" className="secondary compact" disabled={Boolean(busy)} onClick={() => void run("log", () => invoke<Diagnostic[]>("diagnostics"), setEntries)}>
-              <RefreshCw size={16} aria-hidden="true" />{t.diagnosisRefresh}
+              <RefreshCw size={16} aria-hidden="true" />{t.refreshLogs}
             </button>
           </div>
-          <section className="settings-list" aria-label={t.diagnosisTitle}>
+          <section className="settings-list" aria-label={t.logs}>
             {entries.length ? entries.map((entry, index) => <div className="log-row" key={entry.at + index}>
               <Activity size={18} aria-hidden="true" />
               <div><strong>{message(entry.code, entry.code)}</strong><small><bdi>{entry.model}</bdi>
                 {entry.requestId && <> · <code dir="ltr">{entry.requestId}</code></>}</small></div>
               <time dateTime={entry.at}>{new Date(entry.at).toLocaleTimeString("en", { hour: "2-digit", minute: "2-digit" })}</time>
-            </div>) : <div className="empty"><Activity size={25} aria-hidden="true" /><p>{busy === "log" ? t.loading : t.diagnosisEmpty}</p></div>}
+            </div>) : <div className="empty"><Activity size={25} aria-hidden="true" /><p>{busy === "log" ? t.loading : t.logsEmpty}</p></div>}
           </section>
         </>}
       </main>

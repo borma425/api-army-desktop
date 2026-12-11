@@ -395,7 +395,7 @@ fn failure_response(error: Failure) -> Response {
         }
         "upstream_timeout" => "API Army timed out while waiting for the selected model.",
         "request_too_large" => "The request exceeds the API Army desktop size limit.",
-        _ => "API Army could not complete the request. Check Diagnostics for details.",
+        _ => "API Army could not complete the request. Check Logs for details.",
     };
     let mut response = (
         status,

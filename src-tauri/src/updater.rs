@@ -9,7 +9,7 @@ use tokio::sync::Mutex;
 
 use crate::{App, army::Failure, ide};
 
-const RELEASES: &str = "https://github.com/borma425/api-army-desktop/releases/latest";
+const RELEASES: &str = "https://github.com/borma425/api-army-desktop/releases/tag/v";
 
 #[derive(Default)]
 pub struct Updates(Mutex<Option<Update>>);
@@ -19,6 +19,7 @@ pub struct Updates(Mutex<Option<Update>>);
 pub struct Available {
     version: String,
     can_install: bool,
+    notes: Option<String>,
 }
 
 #[derive(Clone, Serialize)]
@@ -57,6 +58,7 @@ pub async fn check_update(
     Ok(pending.as_ref().map(|update| Available {
         version: update.version.clone(),
         can_install: can_install(),
+        notes: update.body.clone(),
     }))
 }
 
@@ -65,6 +67,7 @@ pub async fn apply_update(
     handle: AppHandle,
     app: State<'_, App>,
     updates: State<'_, Updates>,
+    version: String,
     progress: Channel<Progress>,
 ) -> Result<(), Failure> {
     if !can_install() {
@@ -73,7 +76,8 @@ pub async fn apply_update(
     let pending = updates.0.lock().await;
     let update = pending
         .as_ref()
-        .ok_or_else(|| Failure::new("update_check_failed", 503))?;
+        .filter(|update| update.version == version)
+        .ok_or_else(|| Failure::new("update_check_failed", 409))?;
     let mut received = 0usize;
     let mut reported = 0usize;
     let bytes = update
@@ -105,13 +109,21 @@ pub async fn apply_update(
 }
 
 #[tauri::command]
-pub fn open_releases() -> Result<(), Failure> {
+pub async fn open_releases(updates: State<'_, Updates>, version: String) -> Result<(), Failure> {
+    let release = updates
+        .0
+        .lock()
+        .await
+        .as_ref()
+        .filter(|update| update.version == version)
+        .map(|update| format!("{RELEASES}{}", update.version))
+        .ok_or_else(|| Failure::new("update_check_failed", 409))?;
     #[cfg(target_os = "linux")]
     let mut command = Command::new("/usr/bin/xdg-open");
     #[cfg(target_os = "macos")]
     let mut command = Command::new("/usr/bin/open");
     #[cfg(windows)]
     let mut command = Command::new("explorer.exe");
-    command.arg(RELEASES);
+    command.arg(release);
     ide::spawn(command, "update_open_failed")
 }

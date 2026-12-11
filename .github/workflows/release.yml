@@ -94,6 +94,11 @@ jobs:
           path: release
       - name: Create the signed update manifest and publish
         run: |
+          if ! gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
+            gh release create "$RELEASE_TAG" --verify-tag --title "API Army $RELEASE_TAG" --notes-from-tag --draft
+          fi
+          test "$(gh release view "$RELEASE_TAG" --json isDraft --jq .isDraft)" = true
+          gh release view "$RELEASE_TAG" --json body --jq .body > "$RUNNER_TEMP/api-army-release-notes"
           python3 - <<'PYTHON'
           import json, os, re
           from pathlib import Path
@@ -127,14 +132,11 @@ jobs:
               }
           (directory / "latest.json").write_text(json.dumps({
               "version": tag.removeprefix("v"),
+              "notes": (Path(os.environ["RUNNER_TEMP"]) / "api-army-release-notes").read_text().strip(),
               "platforms": platforms,
           }, indent=2) + "\n")
           PYTHON
           mapfile -d '' assets < <(find release -type f -print0)
-          if ! gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
-            gh release create "$RELEASE_TAG" --verify-tag --title "API Army $RELEASE_TAG" --generate-notes --draft
-          fi
-          test "$(gh release view "$RELEASE_TAG" --json isDraft --jq .isDraft)" = true
           gh release upload "$RELEASE_TAG" "${assets[@]}" --clobber
           gh release view "$RELEASE_TAG" --json assets --jq '.assets[].name' > "$RUNNER_TEMP/api-army-release-assets"
           python3 - "$RUNNER_TEMP/api-army-release-assets" <<'PYTHON'

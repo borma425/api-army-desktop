@@ -14,7 +14,9 @@ Claude Code uses the current user’s shared CLI settings and discovers official
 
 ## Updates
 
-API Army checks for updates at startup and while it runs. Select **Update to** to install a signed update and restart from Windows NSIS, Linux AppImage, or Linux Debian packages beginning with version 0.2.2. Debian installs may request administrator approval. Release builds and their signed update manifest are published through GitHub Releases.
+API Army checks for updates at startup and while it runs. The **Updates** button is available from every tab. When a release is available, review **What’s new** and choose **Install update** or **Later**. Signed updates work with Windows NSIS, Linux AppImage, and Linux Debian packages. Debian installs may request administrator approval.
+
+The release workflow copies the GitHub release notes into the app’s update manifest. Put user-facing changes in the annotated version tag or the GitHub release draft.
 
 Each model check makes up to two short requests through your key. For shared model IDs, API Army prefers the selected group when it has a verified route. The API currently sends its text after the upstream answer finishes. The connector supports text and client tool calls and has its own MIT license. Claude Code, Codex, and the API service have their own licensing and access requirements.
 

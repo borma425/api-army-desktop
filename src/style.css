@@ -655,15 +655,38 @@ input::placeholder { color: var(--soft); opacity: 1; }
 .feedback.warning { background: #342819; border-color: #705631; color: var(--warning); }
 .feedback small { display: block; font-size: .84rem; margin-block-start: 3px; }
 
-.update-actions {
-  display: flex;
-  align-items: center;
-  flex-wrap: wrap;
-  gap: 8px;
+.update-control {
+  min-block-size: 40px;
+  padding-inline: 9px;
+  font-size: .79rem;
+  white-space: nowrap;
 }
-.update-button { color: var(--accent); }
-.update-bar { display: flex; justify-content: flex-end; margin-block-end: 12px; }
-.update-actions small { color: var(--soft); }
+.update-control.ready { color: var(--accent); background: var(--positive-bg); border-color: var(--accent-line); }
+.update-offer {
+  display: grid;
+  gap: 12px;
+  margin-block-end: 16px;
+  padding: 15px 16px;
+  border: 1px solid var(--accent-line);
+  border-radius: var(--frame);
+  background: var(--positive-bg);
+}
+.update-offer-heading { display: flex; align-items: flex-start; gap: 11px; }
+.update-offer-icon { padding-block-start: 2px; color: var(--accent); }
+.update-offer h2 { margin: 0; font-size: 1.03rem; }
+.update-offer-heading p { margin: 3px 0 0; color: var(--soft); font-size: .88rem; }
+.update-notes { max-block-size: 15rem; overflow: auto; overflow-wrap: anywhere; }
+.update-notes h3 { margin: 0 0 4px; font-size: .86rem; }
+.update-notes p, .update-notes ul { margin: 0; color: var(--soft); font-size: .89rem; }
+.update-notes p { white-space: pre-wrap; }
+.update-notes ul { padding-inline-start: 1.3em; }
+.update-notes li + li { margin-block-start: 3px; }
+.update-actions { display: flex; flex-wrap: wrap; gap: 8px; justify-content: flex-end; }
+.update-actions button { min-block-size: 40px; }
+.update-progress { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; font-size: .86rem; }
+.update-progress progress { max-inline-size: 100%; accent-color: var(--accent); }
+.update-status { margin: 0; color: var(--danger); font-size: .87rem; }
+.catalog-refresh { min-inline-size: 44px; }
 
 .settings { max-inline-size: 900px; }
 .settings-list { overflow: clip; }
@@ -777,6 +800,7 @@ input::placeholder { color: var(--soft); opacity: 1; }
   .catalog-controls { grid-template-columns: minmax(0, 1fr); }
   .navigation svg { display: none; }
   .brand > span { display: none; }
+  .update-control > span { display: none; }
 }
 
 @media (prefers-reduced-motion: reduce) {
