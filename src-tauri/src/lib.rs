@@ -1,6 +1,5 @@
 mod army;
 mod bridge;
-mod claude;
 mod claude_profile;
 mod codex_profile;
 mod ide;
@@ -22,7 +21,6 @@ use bridge::{Bridge, Client, Diagnostic, Journal, ModelRoute, Secret};
 use claude_profile::ClaudeProfile;
 use codex_profile::CodexProfile;
 use futures_util::{StreamExt, stream};
-use ide::{IdeStatus, StandardLaunch};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tauri::{Manager, State, ipc::Channel};
@@ -140,13 +138,6 @@ struct ActiveCodex {
     bridge: Bridge,
     preferred_group: String,
     picker_synced: bool,
-}
-
-#[derive(Clone, Copy, Deserialize)]
-#[serde(rename_all = "snake_case")]
-enum Harness {
-    Antigravity,
-    Claude,
 }
 
 struct App {
@@ -604,14 +595,6 @@ fn catalog_routes(
 }
 
 #[tauri::command]
-async fn inspect_ide(app: State<'_, App>) -> Result<IdeStatus, Failure> {
-    let home = app.home.clone();
-    tauri::async_runtime::spawn_blocking(move || ide::inspect(&home))
-        .await
-        .map_err(|_| Failure::new("ide_inspection_failed", 500))
-}
-
-#[tauri::command]
 async fn set_claude_enabled(
     app: State<'_, App>,
     enabled: bool,
@@ -750,39 +733,18 @@ fn session_usage(app: State<'_, App>) -> Vec<usage::Row> {
 }
 
 #[tauri::command]
-async fn claude_appearance(app: State<'_, App>) -> Result<Option<bool>, Failure> {
+async fn claude_appearance(app: State<'_, App>) -> Result<claude_profile::Appearance, Failure> {
     let _session = app.session.lock().await;
     claude_profile::appearance(&app.home, &app.config)
 }
 
 #[tauri::command]
-async fn set_claude_appearance(app: State<'_, App>, new_look: Option<bool>) -> Result<(), Failure> {
+async fn set_claude_appearance(
+    app: State<'_, App>,
+    new_look: Option<bool>,
+) -> Result<claude_profile::Appearance, Failure> {
     let _session = app.session.lock().await;
     claude_profile::set_appearance(&app.home, &app.config, new_look)
-}
-
-#[tauri::command]
-async fn open_client(
-    app: State<'_, App>,
-    harness: Harness,
-    executable: Option<PathBuf>,
-    workspace: Option<PathBuf>,
-) -> Result<(), Failure> {
-    let home = app.home.clone();
-    tauri::async_runtime::spawn_blocking(move || {
-        ide::validate_workspace(workspace.as_deref())?;
-        let options = StandardLaunch {
-            home: &home,
-            executable,
-            workspace,
-        };
-        match harness {
-            Harness::Antigravity => ide::open_standard(options),
-            Harness::Claude => claude::open_standard(options),
-        }
-    })
-    .await
-    .map_err(|_| Failure::new("ide_launch_failed", 500))?
 }
 
 #[tauri::command]
@@ -792,7 +754,6 @@ fn diagnostics(app: State<'_, App>) -> Vec<Diagnostic> {
 
 pub fn run() {
     tauri::Builder::default()
-        .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_updater::Builder::new().build())
         .setup(|app| {
             let home = app.path().home_dir()?;
@@ -821,7 +782,6 @@ pub fn run() {
             disconnect,
             check_models,
             sync_catalog,
-            inspect_ide,
             claude_enabled,
             set_claude_enabled,
             codex_enabled,
@@ -829,7 +789,6 @@ pub fn run() {
             claude_appearance,
             set_claude_appearance,
             session_usage,
-            open_client,
             diagnostics,
             updater::check_update,
             updater::apply_update,

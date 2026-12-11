@@ -664,19 +664,17 @@ input::placeholder { color: var(--soft); opacity: 1; }
 .update-button { color: var(--accent); }
 .update-bar { display: flex; justify-content: flex-end; margin-block-end: 12px; }
 .update-actions small { color: var(--soft); }
-.update-setting { margin-block-start: 14px; }
 
 .settings { max-inline-size: 900px; }
-.settings > .integration-panel + .settings-list { margin-block-start: 12px; }
 .settings-list { overflow: clip; }
 .integration-panel-heading {
   display: grid;
   grid-template-columns: auto minmax(0, 1fr) auto;
   align-items: center;
   gap: 12px;
-  padding: 14px;
-  border-block-end: 1px solid var(--stroke);
+  padding: 16px 14px;
 }
+.integration-panel-heading + .integration-panel-heading { border-block-start: 1px solid var(--stroke); }
 .integration-panel-heading h2 { margin: 0; font-size: 1.07rem; }
 .integration-panel-heading p { margin: 4px 0 0; color: var(--soft); font-size: .86rem; }
 .integration-icon {
@@ -702,6 +700,7 @@ input::placeholder { color: var(--soft); opacity: 1; }
 .setting-description span, .log-row small { display: block; color: var(--soft); font-size: .86rem; overflow-wrap: anywhere; }
 .setting-actions { display: flex; gap: 7px; flex-wrap: wrap; justify-content: end; }
 .setting-actions button { min-block-size: 40px; font-size: .87rem; }
+.integration-settings summary + .setting { border-block-start: 1px solid var(--stroke); }
 .usage { margin-block: 15px 7px; padding-inline: 14px; }
 .usage summary { color: var(--ink); cursor: pointer; list-style: none; display: flex; align-items: center; gap: 8px; min-block-size: 50px; border-radius: var(--radius); }
 .usage summary::-webkit-details-marker { display: none; }

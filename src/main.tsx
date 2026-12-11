@@ -1,11 +1,10 @@
 import { useEffect, useId, useMemo, useRef, useState, type FormEvent, type KeyboardEvent, type ReactNode } from "react";
 import { createRoot } from "react-dom/client";
 import { Channel, invoke } from "@tauri-apps/api/core";
-import { open as pickPath } from "@tauri-apps/plugin-dialog";
 import {
   Activity, ArrowDown, ArrowRight, Box, Check,
-  ChevronDown, CircleAlert, CodeXml, Eye, EyeOff, FolderOpen, KeyRound,
-  Layers3, Link2, LoaderCircle, LockKeyhole, Monitor, Network, Plug, Radio, RefreshCw, Search,
+  ChevronDown, CircleAlert, CodeXml, Eye, EyeOff, KeyRound,
+  Layers3, Link2, LoaderCircle, LockKeyhole, Monitor, Network, Plug, Radio, RefreshCw, Search, Settings2,
   ShieldCheck, Terminal,
 } from "lucide-react";
 import "@fontsource-variable/manrope";
@@ -32,14 +31,13 @@ type KeyStatus = {
   };
 };
 type View = { key: KeyStatus; models: Model[]; verified: Record<string, string[]>; checkedAt: number; remembered: boolean; storageWarning: boolean };
-type Ide = { executable: string | null; claudeExecutable: string | null; extensionVersion: string | null; extensionSupported: boolean; codexExecutable: string | null; codexExtensionVersion: string | null };
-type Harness = "antigravity" | "claude";
+type Appearance = "unavailable" | "mixed" | "default" | "new" | "classic";
 type Failure = { code: string; status: number; retryAfter?: number; requestId?: string };
 type Diagnostic = { at: string; model: string; code: string; requestId: string | null };
 type Page = "models" | "integration" | "diagnostics";
 type Integration = "claude" | "codex";
 type UsageRow = { client: string; model: string; requests: number; input: number; output: number; cached: number; cacheWrite: number; estimatedUsd: number | null; unpricedRequests: number };
-type Action = "restore" | "connect" | "refresh" | "scan" | Integration | "appearance" | "open" | "disconnect" | "ide" | "log";
+type Action = "restore" | "connect" | "refresh" | "scan" | Integration | "appearance" | "disconnect" | "log";
 type CheckProgress = { tested: number; total: number };
 
 const CATALOG_SYNC_INTERVAL = 15 * 60 * 1000;
@@ -152,7 +150,6 @@ function GroupSelect({ groups, value, disabled, fixed, t, onChange }: {
 function App() {
   const [page, setPage] = useState<Page>("models");
   const [view, setView] = useState<View | null>(null);
-  const [ide, setIde] = useState<Ide | null>(null);
   const [busy, setBusy] = useState<Action | null>("restore");
   const [error, setError] = useState<Failure | null>(null);
   const [notice, setNotice] = useState<keyof Copy | null>(null);
@@ -162,12 +159,9 @@ function App() {
   const [group, setGroup] = useState("");
   const [selected, setSelected] = useState<ModelSelection | null>(null);
   const [query, setQuery] = useState("");
-  const [executable, setExecutable] = useState<string | null>(null);
-  const [claudeExecutable, setClaudeExecutable] = useState<string | null>(null);
-  const [workspace, setWorkspace] = useState<string | null>(null);
   const [claudeEnabled, setClaudeEnabled] = useState(false);
   const [codexEnabled, setCodexEnabled] = useState(false);
-  const [claudeAppearance, setClaudeAppearance] = useState<boolean | null>(null);
+  const [claudeAppearance, setClaudeAppearance] = useState<Appearance>("unavailable");
   const integrationEnabled = claudeEnabled || codexEnabled;
   const scanInFlight = useRef(false);
   const [checkProgress, setCheckProgress] = useState<CheckProgress | null>(null);
@@ -178,10 +172,8 @@ function App() {
 
 
   useEffect(() => {
-    void invoke<Ide>("inspect_ide").then(setIde, () => undefined);
     void invoke<boolean>("claude_enabled").then(setClaudeEnabled, (reason: unknown) => setError(failure(reason)));
     void invoke<boolean>("codex_enabled").then(setCodexEnabled, (reason: unknown) => setError(failure(reason)));
-    void invoke<boolean | null>("claude_appearance").then(setClaudeAppearance, () => undefined);
     void invoke<View | null>("initialize").then((next) => {
       if (next) acceptConnection(next);
     }, (reason: unknown) => setError(failure(reason))).finally(() => setBusy(null));
@@ -211,9 +203,7 @@ function App() {
   }, [compatible, group, query]);
   const model = selected ? visible.find((item) => item.id === selected.id && item.groups.includes(selected.group)) : undefined;
   const modelGroup = model && selected?.group;
-  const canLaunch = Boolean(ide?.extensionSupported && (ide?.executable || executable));
-  const canLaunchClaude = Boolean(ide?.claudeExecutable || claudeExecutable);
-  const launchDisabled = Boolean(busy) || updates.installing;
+  const controlsDisabled = Boolean(busy) || updates.installing;
 
   function filterGroup(next: string) {
     if (next === group) return;
@@ -352,29 +342,14 @@ function App() {
 
   function changeAppearance(value: string) {
     const newLook = value === "default" ? null : value === "new";
-    void run("appearance", () => invoke("set_claude_appearance", { newLook }), () => {
-      setClaudeAppearance(newLook);
+    void run("appearance", () => invoke<Appearance>("set_claude_appearance", { newLook }), (appearance) => {
+      setClaudeAppearance(appearance);
       setNotice("appearanceSaved");
     });
   }
 
   function refreshCatalog() {
     void run("refresh", () => checkModels(false), () => setNotice("catalogSynced"));
-  }
-
-  function openClient(harness: Harness) {
-    const path = harness === "claude" ? claudeExecutable : executable;
-    void run("open", () => invoke("open_client", { harness, executable: path, workspace }), () => {
-      setNotice(harness === "claude" ? "cliOpened" : "opened");
-    });
-  }
-
-  function selectPath(target: Harness | "workspace") {
-    const directory = target === "workspace";
-    const apply = directory ? setWorkspace : target === "claude" ? setClaudeExecutable : setExecutable;
-    void run("ide", () => pickPath({ multiple: false, directory }), (path) => {
-      if (typeof path === "string") apply(path);
-    });
   }
 
   function statusBanner() {
@@ -423,7 +398,7 @@ function App() {
     </header>
       <main className="content" id="content" tabIndex={-1}>
         {statusBanner()}
-        {updates.available && page !== "integration" && <div className="update-bar"><UpdateActions state={updates} disabled={Boolean(busy)} /></div>}
+        {updates.available && <div className="update-bar"><UpdateActions state={updates} disabled={Boolean(busy)} /></div>}
         {checkProgress && <div className="check-progress" role="status">
           <Activity size={18} aria-hidden="true" />
           <span>{t.checking} <bdi>{numbers.format(checkProgress.tested)} / {numbers.format(checkProgress.total)}</bdi></span>
@@ -491,7 +466,7 @@ function App() {
                   <Search size={24} aria-hidden="true" />
                   <strong>{compatible.length ? t.noModels : t.noCompatible}</strong>
                   <p>{compatible.length ? t.searchHint : view.checkedAt ? t.noCompatibleHint : t.checkHint}</p>
-                  {!compatible.length && <button className="secondary" type="button" onClick={scanModels} disabled={launchDisabled}>
+                  {!compatible.length && <button className="secondary" type="button" onClick={scanModels} disabled={controlsDisabled}>
                     <Activity size={16} aria-hidden="true" />{t.checkModels}
                   </button>}
                 </div>}
@@ -512,83 +487,46 @@ function App() {
         </>}
 
         {page === "integration" && <div className="settings">
-          <div className="page-heading"><div><h1>{t.integration}</h1><p className="intro">{t.integrationIntro}</p></div></div>
-          <section className="settings-list integration-panel" aria-labelledby="claude-integration">
-            <header className="integration-panel-heading">
-              <span className="integration-icon"><img src={claudeIcon} width={26} height={26} alt="" /></span>
-              <div>
-                <h2 id="claude-integration">{t.code}</h2>
-                <p>{!view ? t.connectToEnable : claudeEnabled ? t.activeClaude : t.ideBody}</p>
+          <div className="page-heading">
+            <div><h1>{t.integration}</h1><p className="intro">{view ? t.integrationIntro : t.connectToEnable}</p></div>
+          </div>
+          <section className="settings-list integration-panel" aria-label={t.codingTools}>
+            {([
+              { client: "claude", name: t.code, icon: claudeIcon, description: t.claudeClients, enabled: claudeEnabled },
+              { client: "codex", name: "Codex", icon: codexIcon, description: t.codexClients, enabled: codexEnabled },
+            ] as const).map(({ client, name, icon, description, enabled }) => (
+              <div key={client} className="integration-panel-heading">
+                <span className="integration-icon"><img src={icon} width={26} height={26} alt="" /></span>
+                <div><h2>{name}</h2><p>{description}</p></div>
+                <IntegrationSwitch name={name} enabled={enabled} pending={busy === client}
+                  disabled={!view || controlsDisabled} onToggle={() => toggleIntegration(client)} />
               </div>
-              <IntegrationSwitch name={t.code} enabled={claudeEnabled} pending={busy === "claude"}
-                disabled={!view || launchDisabled} onToggle={() => toggleIntegration("claude")} />
-            </header>
-            <Setting icon={<Terminal size={20} />} title={t.cli}
-              description={claudeExecutable || ide?.claudeExecutable ? <code dir="ltr">{claudeExecutable || ide?.claudeExecutable}</code> : t.cliMissing}>
-              {claudeExecutable && <button type="button" className="text-button" onClick={() => setClaudeExecutable(null)}>{t.automatic}</button>}
-              <button type="button" className="secondary" disabled={launchDisabled} onClick={() => selectPath("claude")}>{t.find}</button>
-              <button type="button" className="secondary" disabled={launchDisabled || !canLaunchClaude} onClick={() => openClient("claude")}>{t.openCli}</button>
-            </Setting>
-            <Setting icon={<Monitor size={20} />} title={t.editor}
-              description={executable || ide?.executable ? <code dir="ltr">{executable || ide?.executable}</code> : t.missing}>
-              {executable && <button type="button" className="text-button" onClick={() => setExecutable(null)}>{t.automatic}</button>}
-              <button type="button" className="secondary" disabled={launchDisabled} onClick={() => selectPath("antigravity")}>{t.find}</button>
-              <button type="button" className="secondary" disabled={launchDisabled || !canLaunch} onClick={() => openClient("antigravity")}>{t.open}</button>
-            </Setting>
-            <Setting icon={<Terminal size={20} />} title={t.extension}
-              description={ide?.extensionSupported ? <code dir="ltr">{ide.extensionVersion}</code> : ide?.extensionVersion ? t.extensionOld : t.extensionMissing}>
-              <button type="button" className="secondary" disabled={Boolean(busy)} onClick={() => void run("ide", () => invoke<Ide>("inspect_ide"), setIde)}>{t.recheck}</button>
-            </Setting>
-            {ide?.extensionSupported && <Setting icon={<Monitor size={20} />} title={t.claudeAppearance} description={t.appearanceDescription}>
-              <select className="secondary appearance-select" aria-label={t.claudeAppearance} disabled={launchDisabled}
-                value={claudeAppearance === null ? "default" : claudeAppearance ? "new" : "classic"}
-                onChange={(event) => changeAppearance(event.target.value)}>
+            ))}
+          </section>
+          {view && <><SessionUsage /><UsagePanel view={view} t={t} /></>}
+          <details className="usage integration-settings" onToggle={(event) => {
+            if (event.currentTarget.open) void invoke<Appearance>("claude_appearance").then(setClaudeAppearance, () => undefined);
+          }}>
+            <summary><Settings2 size={18} aria-hidden="true" /><strong>{t.settings}</strong><ArrowDown size={16} aria-hidden="true" /></summary>
+            {claudeAppearance !== "unavailable" && <Setting icon={<Monitor size={20} />} title={t.claudeAppearance} description={t.appearanceDescription}>
+              <select className="secondary appearance-select" aria-label={t.claudeAppearance} disabled={controlsDisabled}
+                value={claudeAppearance} onChange={(event) => changeAppearance(event.target.value)}>
+                {claudeAppearance === "mixed" && <option value="mixed" disabled>{t.appearanceMixed}</option>}
                 <option value="default">{t.appearanceDefault}</option>
                 <option value="new">{t.appearanceNew}</option>
                 <option value="classic">{t.appearanceClassic}</option>
               </select>
             </Setting>}
-          </section>
-          <section className="settings-list integration-panel" aria-labelledby="codex-integration">
-            <header className="integration-panel-heading">
-              <span className="integration-icon"><img src={codexIcon} width={26} height={26} alt="" /></span>
-              <div>
-                <h2 id="codex-integration">Codex</h2>
-                <p>{!view ? t.connectToEnable : codexEnabled ? t.activeCodex : t.codexBody}</p>
-              </div>
-              <IntegrationSwitch name="Codex" enabled={codexEnabled} pending={busy === "codex"}
-                disabled={!view || launchDisabled} onToggle={() => toggleIntegration("codex")} />
-            </header>
-            <Setting icon={<Terminal size={20} />} title={t.codexCli}
-              description={ide?.codexExecutable ? <code dir="ltr">{ide.codexExecutable}</code> : t.codexCliMissing} />
-            <Setting icon={<CodeXml size={20} />} title={t.codexExtension}
-              description={ide?.codexExtensionVersion ? <code dir="ltr">{ide.codexExtensionVersion}</code> : t.codexExtensionMissing}>
-              <button type="button" className="secondary" disabled={launchDisabled} onClick={() => void run("ide", () => invoke<Ide>("inspect_ide"), setIde)}>{t.recheck}</button>
-              <button type="button" className="secondary" disabled={launchDisabled || !(ide?.executable || executable)} onClick={() => openClient("antigravity")}>{t.open}</button>
-            </Setting>
-          </section>
-          <section className="settings-list" aria-label={t.integrationSettings}>
-            <Setting icon={<FolderOpen size={20} />} title={t.workspace}
-              description={workspace ? <code dir="ltr">{workspace}</code> : t.workspaceEmpty}>
-              {workspace && <button type="button" className="text-button" onClick={() => setWorkspace(null)}>{t.clearFolder}</button>}
-              <button type="button" className="secondary" disabled={Boolean(busy)} onClick={() => selectPath("workspace")}>{t.folder}</button>
-            </Setting>
             {view && <Setting icon={<Activity size={20} />} title={t.modelCheck} description={integrationEnabled ? t.autoCheckHint : t.checkHint}>
-              <button type="button" className="secondary" disabled={launchDisabled} onClick={scanModels}>{t.checkModels}</button>
+              <button type="button" className="secondary" disabled={controlsDisabled} onClick={scanModels}>{t.checkModels}</button>
             </Setting>}
-          </section>
-          <div className="settings-list update-setting">
             <Setting icon={<RefreshCw size={20} />} title={t.updates} description={t.updatesDescription}>
               <UpdateActions state={updates} disabled={Boolean(busy)} settings />
             </Setting>
-          </div>
-          {view && <>
-            <SessionUsage />
-            <UsagePanel view={view} t={t} />
-            <Setting icon={<LockKeyhole size={20} />} title={t.storage} description={view.remembered ? t.stored : t.memory}>
+            {view && <Setting icon={<LockKeyhole size={20} />} title={t.storage} description={view.remembered ? t.stored : t.memory}>
               <button className="secondary disconnect" type="button" disabled={Boolean(busy)} onClick={disconnect}>{t.disconnect}</button>
-            </Setting>
-          </>}
+            </Setting>}
+          </details>
         </div>}
 
         {page === "diagnostics" && <>

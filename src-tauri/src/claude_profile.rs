@@ -1,4 +1,5 @@
 use std::{
+    env,
     fs::{self, File, OpenOptions},
     io,
     path::{Path, PathBuf},
@@ -207,28 +208,14 @@ fn prepare(
     requested.push((Some("env"), "ANTHROPIC_MODEL", json!("")));
     requested.extend(default_settings(selected));
     requested.extend(picker_settings(&bridge.models()));
-    let claude = home.join(".claude/settings.json");
-    let mut files = vec![prepare_file(&claude, requested)?];
-    for (extension_home, name) in [
-        (".antigravity-ide", "Antigravity IDE"),
-        (".antigravity", "Antigravity"),
-        (".vscode", "Code"),
-        (".vscode-insiders", "Code - Insiders"),
-        (".vscode-oss", "Code - OSS"),
-        (".cursor", "Cursor"),
-        (".windsurf", "Windsurf"),
-        (".vscode", "VSCodium"),
-    ] {
-        let editor = config.join(name);
-        let path = editor.join("User/settings.json");
-        if !editor.is_dir() && !home.join(extension_home).join("extensions").is_dir() {
-            continue;
-        }
-        // VS Code and VSCodium can share an extension directory. Only edit an
-        // existing VSCodium profile in that case.
-        if name == "VSCodium" && !editor.is_dir() {
-            continue;
-        }
+    let claude_config = env::var_os("CLAUDE_CONFIG_DIR")
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute())
+        .unwrap_or_else(|| home.join(".claude"));
+    let cli_settings = claude_config.join("settings.json");
+    let cli_settings = cli_settings.canonicalize().unwrap_or(cli_settings);
+    let mut files = vec![prepare_file(&cli_settings, requested)?];
+    for path in ide::claude_settings_paths(home, config) {
         let source = read(&path)?;
         let current = parse(source.as_deref().unwrap_or("{}"))?;
         let current_env = array(&current, EDITOR_ENV)?;
@@ -254,38 +241,55 @@ fn prepare(
 
 const NEW_LOOK: &str = "claudeCode.newLook";
 
-fn appearance_path(home: &Path, config: &Path) -> PathBuf {
-    let name = if config.join("Antigravity IDE").is_dir()
-        || home.join(".antigravity-ide/extensions").is_dir()
-    {
-        "Antigravity IDE"
-    } else {
-        "Antigravity"
-    };
-    config.join(name).join("User/settings.json")
+#[derive(Clone, Copy, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Appearance {
+    Unavailable,
+    Mixed,
+    Default,
+    New,
+    Classic,
 }
 
-pub fn appearance(home: &Path, config: &Path) -> Result<Option<bool>, Failure> {
-    let path = appearance_path(home, config);
-    let source = read(&path).map_err(|_| write_error())?;
-    let settings = parse(source.as_deref().unwrap_or("{}")).map_err(|_| write_error())?;
-    Ok(settings[NEW_LOOK].as_bool())
+pub fn appearance(home: &Path, config: &Path) -> Result<Appearance, Failure> {
+    let mut current = Appearance::Unavailable;
+    for path in ide::claude_settings_paths(home, config) {
+        let source = read(&path).map_err(|_| write_error())?;
+        let settings = parse(source.as_deref().unwrap_or("{}")).map_err(|_| write_error())?;
+        let next = match settings[NEW_LOOK].as_bool() {
+            Some(true) => Appearance::New,
+            Some(false) => Appearance::Classic,
+            None => Appearance::Default,
+        };
+        if current != Appearance::Unavailable && current != next {
+            return Ok(Appearance::Mixed);
+        }
+        current = next;
+    }
+    Ok(current)
 }
 
-pub fn set_appearance(home: &Path, config: &Path, enabled: Option<bool>) -> Result<(), Failure> {
-    let path = appearance_path(home, config);
-    let before = read(&path).map_err(|_| write_error())?;
-    if before.is_none() && enabled.is_none() {
-        return Ok(());
+pub fn set_appearance(
+    home: &Path,
+    config: &Path,
+    enabled: Option<bool>,
+) -> Result<Appearance, Failure> {
+    for path in ide::claude_settings_paths(home, config) {
+        let before = read(&path).map_err(|_| write_error())?;
+        let settings = parse(before.as_deref().unwrap_or("{}")).map_err(|_| write_error())?;
+        if enabled.map(Value::Bool).as_ref() == settings.get(NEW_LOOK) {
+            continue;
+        }
+        let document = document(before.as_deref().unwrap_or("{}")).map_err(|_| write_error())?;
+        let root = document.object_value_or_create().ok_or_else(write_error)?;
+        let value = enabled.map(Value::Bool);
+        set(&root, NEW_LOOK, value.as_ref());
+        if read(&path).map_err(|_| write_error())? != before {
+            return Err(Failure::new("claude_settings_changed", 409));
+        }
+        ide::write_file(&path, &document.to_string()).map_err(|_| write_error())?;
     }
-    let document = document(before.as_deref().unwrap_or("{}")).map_err(|_| write_error())?;
-    let root = document.object_value_or_create().ok_or_else(write_error)?;
-    let value = enabled.map(Value::Bool);
-    set(&root, NEW_LOOK, value.as_ref());
-    if read(&path).map_err(|_| write_error())? != before {
-        return Err(Failure::new("claude_settings_changed", 409));
-    }
-    ide::write_file(&path, &document.to_string()).map_err(|_| write_error())
+    appearance(home, config)
 }
 
 fn default_settings(selected: &str) -> [(Option<&'static str>, &'static str, Value); 6] {
@@ -552,6 +556,26 @@ mod tests {
         let settings = home.join(".claude/settings.json");
         let original = "{\n  // User's preference\n  \"model\": \"sonnet\"\n}\n";
         ide::write_file(&settings, original).unwrap();
+        for directory in [".vscode", ".vscode-insiders"] {
+            ide::write_json(
+                &home
+                    .join(directory)
+                    .join("extensions/anthropic.claude-code-2.1.345/package.json"),
+                &json!({"publisher":"Anthropic", "name":"claude-code", "version":"2.1.345"}),
+            )
+            .unwrap();
+        }
+        let stable = home.join("Code/User/settings.json");
+        let insiders = home.join("Code - Insiders/User/settings.json");
+        let named = home.join("Code/User/profiles/client-profile/settings.json");
+        let unrelated = home.join("Cursor/User/settings.json");
+        let editor_preferences = json!({
+            "editor.fontSize":16,
+            EDITOR_ENV:[{"name":"USER_FLAG","value":"keep"}]
+        });
+        ide::write_json(&stable, &editor_preferences).unwrap();
+        ide::write_json(&named, &json!({"editor.tabSize":2})).unwrap();
+        ide::write_json(&unrelated, &json!({"editor.tabSize":4})).unwrap();
         let route = |id: &str| ModelRoute {
             model: serde_json::from_value(json!({
                 "id":id, "owned_by":id.split('/').next().unwrap(),
@@ -571,6 +595,17 @@ mod tests {
         .await
         .unwrap();
         let profile = ClaudeProfile::activate(home, home, home, &bridge, "old/model").unwrap();
+        for path in [&stable, &insiders, &named] {
+            let editor = parse(&fs::read_to_string(path).unwrap()).unwrap();
+            assert_eq!(editor["claudeCode.disableLoginPrompt"], true);
+            assert!(array(&editor, EDITOR_ENV).unwrap().iter().any(|entry| {
+                entry["name"] == "ANTHROPIC_BASE_URL" && entry["value"] == bridge.url
+            }));
+        }
+        assert_eq!(
+            parse(&fs::read_to_string(&unrelated).unwrap()).unwrap(),
+            json!({"editor.tabSize":4})
+        );
         let mut current = parse(&fs::read_to_string(&settings).unwrap()).unwrap();
         current["theme"] = json!("dark");
         ide::write_json(&settings, &current).unwrap();
@@ -586,6 +621,15 @@ mod tests {
         assert_eq!(updated["env"]["ANTHROPIC_BASE_URL"], bridge.url);
         assert_eq!(updated["theme"], "dark");
         profile.deactivate().unwrap();
+        assert_eq!(
+            parse(&fs::read_to_string(&stable).unwrap()).unwrap(),
+            editor_preferences
+        );
+        assert_eq!(
+            parse(&fs::read_to_string(&named).unwrap()).unwrap(),
+            json!({"editor.tabSize":2})
+        );
+        assert!(!insiders.exists());
         assert_eq!(
             parse(&fs::read_to_string(&settings).unwrap()).unwrap(),
             json!({"model":"sonnet","theme":"dark"})
