@@ -16,7 +16,7 @@
 
 ![The API Army Models tab shows compatible models from Anthropic, Google, and OpenAI in a demo workspace.](.github/media/models.png)
 
-The screenshots show a demo workspace. Your catalog depends on the models available to your API Army key.
+The Models screenshot shows a demo workspace. Your catalog depends on the models available to your API Army key.
 
 ## Get started
 
@@ -38,9 +38,32 @@ API Army applies the selected integration to local clients that use their standa
 
 Codex loads the custom catalog when it starts. After API Army updates the catalog, quit and reopen Codex and start a new local chat. You can also select a model in API Army and choose **Set as Codex default** for new chats.
 
-Choose reasoning effort in Codex for models whose API Army group advertises support. Claude Code effort is passed through when the client sends it for a supported model and level. The available levels depend on the selected model and group.
-
 ![The API Army Integration tab shows independent Claude Code and Codex switches, along with usage and settings.](.github/media/integrations.png)
+
+### OpenAI Astra in Claude Code
+
+With the **Claude Code** integration on, start a new Claude Code session and choose `openai/gpt-6.2-astra` in the model picker if it’s available to your key. Claude Code runs the tools in your workspace, and API Army sends the model requests to Astra.
+
+![Claude Code reads cli-check.txt with the Read tool. The composer shows openai/gpt-6.2-astra at High reasoning effort.](.github/media/claude-code-astra-high.png)
+
+*GPT-6.2 Astra at High effort reads a test file and returns its contents inside Claude Code.*
+
+### Choose a reasoning level
+
+Reasoning effort controls how much work a model can put into a reply. Lower levels usually respond sooner and use fewer reasoning tokens. Higher levels give the model more room to work through a problem and can take longer or use more tokens.
+
+| Level | When to try it |
+| --- | --- |
+| **Low** | Quick questions and small, straightforward edits |
+| **Medium** | Everyday coding tasks |
+| **High** | Debugging or changes across several files |
+| **Extra High** (`xhigh`) | Hard bugs and tasks with several dependencies |
+| **Maximum** (`max`) | The most demanding tasks, on models that offer it |
+
+- In **Codex**, select a model, then choose its reasoning level in the composer.
+- In **Claude Code**, use the effort picker when your editor shows it, or run `/effort` in a Claude Code terminal session. [Claude Code effort settings](https://code.claude.com/docs/en/model-config#adjust-effort-level)
+
+The options depend on the client, model, and API Army group. API Army forwards the level when the selected route supports it. [OpenAI reasoning guide](https://developers.openai.com/api/docs/guides/reasoning)
 
 ## Use the API in your own apps
 
