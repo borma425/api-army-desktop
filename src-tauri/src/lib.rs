@@ -7,6 +7,8 @@ mod protocol;
 mod responses;
 mod updater;
 mod usage;
+#[cfg(windows)]
+mod windows_claude;
 
 use std::{
     collections::BTreeMap,
@@ -663,6 +665,39 @@ async fn claude_enabled(app: State<'_, App>) -> Result<bool, Failure> {
     Ok(session.claude.is_some())
 }
 
+#[cfg(windows)]
+#[tauri::command]
+async fn launch_claude(app: State<'_, App>) -> Result<windows_claude::Launch, Failure> {
+    let session = app.session.lock().await;
+    let active = session
+        .claude
+        .as_ref()
+        .ok_or_else(|| Failure::new("claude_integration_off", 409))?;
+    let home = app.home.clone();
+    let config = app.config.clone();
+    let editors: Vec<_> = ide::claude_editors(&home, &config)
+        .filter(|name| {
+            claude_profile::editor_uses_gateway(
+                &config.join(name).join("User/settings.json"),
+                &active.bridge,
+            )
+        })
+        .collect();
+    let url = active.bridge.url.clone();
+    let token = active.bridge.token.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        windows_claude::launch(&home, &config, &editors, &url, &token)
+    })
+    .await
+    .map_err(|_| Failure::new("claude_launch_failed", 500))?
+}
+
+#[cfg(not(windows))]
+#[tauri::command]
+fn launch_claude() -> Result<(), Failure> {
+    Err(Failure::new("unsupported_platform", 400))
+}
+
 #[tauri::command]
 async fn set_codex_enabled(
     app: State<'_, App>,
@@ -815,6 +850,7 @@ pub fn run() {
             sync_catalog,
             claude_enabled,
             set_claude_enabled,
+            launch_claude,
             codex_enabled,
             set_codex_enabled,
             set_codex_default,

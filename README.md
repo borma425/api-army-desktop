@@ -36,6 +36,8 @@ API Army routes requests from the tool’s own harness to your selected models. 
 
 API Army applies the selected integration to local clients that use their standard configuration. Keep API Army open while connected. Turn a switch off to restore that tool’s original settings, then start a new session.
 
+On Windows, turn on **Claude Code** and choose **Open Claude Code**. API Army can reopen a supported editor with the extension installed or open the CLI in a new terminal. Save your work if the editor asks before closing. The CLI uses the API Army connection for the new session.
+
 Codex loads the custom catalog when it starts. After API Army updates the catalog, quit and reopen Codex and start a new local chat. You can also select a model in API Army and choose **Set as Codex default** for new chats.
 
 ![The API Army Integration tab shows independent Claude Code and Codex switches, along with usage and settings.](.github/media/integrations.png)

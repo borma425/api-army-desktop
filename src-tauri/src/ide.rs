@@ -23,15 +23,8 @@ const EDITORS: &[(&str, &str)] = &[
 
 pub fn claude_settings_paths(home: &Path, config: &Path) -> Vec<PathBuf> {
     let mut settings = BTreeSet::new();
-    for &(extension_home, config_name) in EDITORS {
+    for config_name in claude_editors(home, config) {
         let config_path = config.join(config_name);
-        let extension_path = home.join(extension_home).join("extensions");
-        // Code OSS and VSCodium can share extensions. Identify those editors by their data directories.
-        if (extension_home == ".vscode-oss" && !config_path.is_dir())
-            || !has_claude_extension(&extension_path)
-        {
-            continue;
-        }
         let user = config_path.join("User");
         settings.insert(settings_path(&user));
         if let Ok(profiles) = fs::read_dir(user.join("profiles")) {
@@ -41,6 +34,22 @@ pub fn claude_settings_paths(home: &Path, config: &Path) -> Vec<PathBuf> {
         }
     }
     settings.into_iter().collect()
+}
+
+pub fn claude_editors<'a>(
+    home: &'a Path,
+    config: &'a Path,
+) -> impl Iterator<Item = &'static str> + 'a {
+    EDITORS
+        .iter()
+        .filter_map(move |&(extension_home, config_name)| {
+            // Code OSS and VSCodium can share extensions.
+            if extension_home == ".vscode-oss" && !config.join(config_name).is_dir() {
+                return None;
+            }
+            has_claude_extension(&home.join(extension_home).join("extensions"))
+                .then_some(config_name)
+        })
 }
 
 fn has_claude_extension(extensions: &Path) -> bool {

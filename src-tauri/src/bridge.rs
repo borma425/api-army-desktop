@@ -616,6 +616,42 @@ mod tests {
             .unwrap();
         assert_eq!(response.status(), 400);
         assert_eq!(journal.read()[0].code, "unsupported_reasoning_effort");
+        #[cfg(windows)]
+        if let Some(binary) = std::env::var_os("API_ARMY_QA_CLAUDE_CLI") {
+            let home = tempfile::tempdir().unwrap();
+            let path = std::path::PathBuf::from(binary);
+            let url = bridge.url.clone();
+            let token = bridge.token.clone();
+            let output = tokio::task::spawn_blocking(move || {
+                crate::windows_claude::terminal_command(&path, home.path(), &url, token.as_str())
+                    .env("USERPROFILE", home.path())
+                    .env("CLAUDE_CONFIG_DIR", home.path().join(".claude"))
+                    .args([
+                        "--print",
+                        "--tools",
+                        "",
+                        "--effort",
+                        "xhigh",
+                        "--model",
+                        "openai/qa-model",
+                        "Reply briefly.",
+                    ])
+                    .output()
+                    .unwrap()
+            })
+            .await
+            .unwrap();
+            assert!(
+                output.status.success()
+                    && String::from_utf8_lossy(&output.stdout).contains("All set."),
+                "The Windows Claude CLI did not receive the fixture reply: {} {}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr),
+            );
+            println!(
+                "The official Windows Claude CLI used the API Army gateway with a fresh profile."
+            );
+        }
         drop(bridge);
         server.abort();
     }

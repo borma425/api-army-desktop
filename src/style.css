@@ -700,6 +700,8 @@ input::placeholder { color: var(--soft); opacity: 1; }
 .integration-panel-heading + .integration-panel-heading { border-block-start: 1px solid var(--stroke); }
 .integration-panel-heading h2 { margin: 0; font-size: 1.07rem; }
 .integration-panel-heading p { margin: 4px 0 0; color: var(--soft); font-size: .86rem; }
+.integration-actions { display: flex; align-items: center; gap: 8px; }
+.open-claude { min-block-size: 44px; }
 .integration-icon {
   display: grid;
   place-items: center;
@@ -794,6 +796,9 @@ input::placeholder { color: var(--soft); opacity: 1; }
   .setting { gap: 8px; padding: 10px; flex-wrap: wrap; }
   .setting-actions { margin-inline-start: 43px; }
   .integration-panel-heading { gap: 8px; padding: 10px; }
+  .integration-actions { display: contents; }
+  .integration-actions .integration-switch { grid-column: 3; grid-row: 1; }
+  .integration-actions .open-claude { grid-column: 2 / -1; justify-self: start; }
 }
 
 @media (max-width: 365px) {

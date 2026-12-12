@@ -36,6 +36,16 @@ jobs:
           sudo apt-get install -y --no-install-recommends libwebkit2gtk-4.1-dev libappindicator3-dev libdbus-1-dev librsvg2-dev patchelf
       - run: npm ci
       - run: node -e "const version = require('./src-tauri/tauri.conf.json').version; if (process.env.GITHUB_REF_TYPE === 'tag' && process.env.GITHUB_REF_NAME !== 'v' + version) throw new Error('Tag must match the app version')"
+      - if: runner.os == 'Windows'
+        name: Prepare the Windows Claude Code integration test
+        shell: pwsh
+        run: |
+          $fixture = Join-Path $env:RUNNER_TEMP 'claude-code-fixture'
+          npm install --prefix $fixture --ignore-scripts --no-audit --no-fund @anthropic-ai/claude-code-win32-x64@2.1.345
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $cli = Get-ChildItem (Join-Path $fixture 'node_modules/@anthropic-ai/claude-code-win32-x64') -Recurse -Filter claude.exe -File | Select-Object -First 1
+          if (!$cli) { throw 'The Windows Claude Code binary is missing' }
+          "API_ARMY_QA_CLAUDE_CLI=$($cli.FullName)" >> $env:GITHUB_ENV
       - run: cargo test --locked --manifest-path src-tauri/Cargo.toml
       - name: Build signed installers
         env:

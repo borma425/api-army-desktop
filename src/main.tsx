@@ -36,11 +36,18 @@ type Failure = { code: string; status: number; retryAfter?: number; requestId?: 
 type Diagnostic = { at: string; model: string; code: string; requestId: string | null };
 type Page = "models" | "integration" | "logs";
 type Integration = "claude" | "codex";
+type ClaudeLaunch = "opened_editor" | "restarted_editor" | "opened_terminal";
 type UsageRow = { client: string; model: string; requests: number; input: number; output: number; cached: number; cacheWrite: number; estimatedUsd: number | null; unpricedRequests: number };
-type Action = "restore" | "connect" | "refresh" | "scan" | Integration | "codexDefault" | "appearance" | "disconnect" | "log";
+type Action = "restore" | "connect" | "refresh" | "scan" | Integration | "openClaude" | "codexDefault" | "appearance" | "disconnect" | "log";
 type CheckProgress = { tested: number; total: number };
 
 const CATALOG_SYNC_INTERVAL = 15 * 60 * 1000;
+const WINDOWS = /\bWindows\b/.test(navigator.userAgent);
+const CLAUDE_LAUNCH_NOTICE = {
+  opened_editor: "claudeEditorOpened",
+  restarted_editor: "claudeEditorRestarted",
+  opened_terminal: "claudeTerminalOpened",
+} as const;
 
 function failure(value: unknown): Failure {
   if (typeof value === "object" && value && "code" in value && typeof value.code === "string") {
@@ -338,12 +345,17 @@ function App() {
     }, (next) => {
       if (client === "claude") {
         setClaudeEnabled(next);
-        setNotice(next ? "claudeOn" : "claudeOff");
+        setNotice(next ? (WINDOWS ? "claudeOnWindows" : "claudeOn") : "claudeOff");
       } else {
         setCodexEnabled(next);
         setNotice(next ? "codexOn" : "codexOff");
       }
     });
+  }
+
+  function openClaude() {
+    void run("openClaude", () => invoke<ClaudeLaunch>("launch_claude"),
+      (result) => setNotice(CLAUDE_LAUNCH_NOTICE[result]));
   }
 
   function changeAppearance(value: string) {
@@ -516,8 +528,14 @@ function App() {
               <div key={client} className="integration-panel-heading">
                 <span className="integration-icon"><img src={icon} width={26} height={26} alt="" /></span>
                 <div><h2>{name}</h2><p>{description}</p></div>
-                <IntegrationSwitch name={name} enabled={enabled} pending={busy === client}
-                  disabled={!view || controlsDisabled} onToggle={() => toggleIntegration(client)} />
+                <div className="integration-actions">
+                  {WINDOWS && client === "claude" && enabled && <button className="secondary compact open-claude" type="button"
+                    disabled={controlsDisabled} aria-busy={busy === "openClaude"} onClick={openClaude}>
+                    <ArrowRight size={16} aria-hidden="true" />{busy === "openClaude" ? t.openingClaude : t.openClaude}
+                  </button>}
+                  <IntegrationSwitch name={name} enabled={enabled} pending={busy === client}
+                    disabled={!view || controlsDisabled} onToggle={() => toggleIntegration(client)} />
+                </div>
               </div>
             ))}
           </section>

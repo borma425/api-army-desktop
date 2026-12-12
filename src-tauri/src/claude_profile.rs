@@ -146,6 +146,30 @@ impl ClaudeProfile {
     }
 }
 
+#[cfg(windows)]
+pub fn editor_uses_gateway(settings: &Path, bridge: &Bridge) -> bool {
+    let Some(settings) = read(settings)
+        .ok()
+        .flatten()
+        .and_then(|contents| parse(&contents).ok())
+    else {
+        return false;
+    };
+    settings["claudeCode.disableLoginPrompt"] == true
+        && array(&settings, EDITOR_ENV).is_ok_and(|variables| {
+            [
+                ("ANTHROPIC_BASE_URL", bridge.url.as_str()),
+                ("ANTHROPIC_AUTH_TOKEN", bridge.token.as_str()),
+            ]
+            .iter()
+            .all(|(name, value)| {
+                variables
+                    .iter()
+                    .any(|entry| entry["name"] == *name && entry["value"] == *value)
+            })
+        })
+}
+
 impl Drop for ClaudeProfile {
     fn drop(&mut self) {
         let _ = self.deactivate();
@@ -187,20 +211,7 @@ fn prepare(
     bridge: &Bridge,
     selected: &str,
 ) -> io::Result<Vec<FileEdit>> {
-    let mut env = vec![
-        ("ANTHROPIC_BASE_URL", bridge.url.as_str()),
-        ("ANTHROPIC_AUTH_TOKEN", bridge.token.as_str()),
-        ("CLAUDE_CODE_USE_BEDROCK", "0"),
-        ("CLAUDE_CODE_USE_VERTEX", "0"),
-        ("CLAUDE_CODE_USE_FOUNDRY", "0"),
-        ("CLAUDE_CODE_USE_MANTLE", "0"),
-        ("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1"),
-        ("CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS", "1"),
-        ("CLAUDE_CODE_ATTRIBUTION_HEADER", "0"),
-        ("CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY", "1"),
-        ("ENABLE_TOOL_SEARCH", "false"),
-    ];
-    env.sort_unstable_by_key(|(name, _)| *name);
+    let env = gateway_environment(&bridge.url, bridge.token.as_str());
     let mut requested: Vec<_> = env
         .iter()
         .map(|(name, value)| (Some("env"), *name, json!(value)))
@@ -221,7 +232,12 @@ fn prepare(
         let current_env = array(&current, EDITOR_ENV)?;
         let mut variables: Vec<_> = current_env
             .iter()
-            .filter(|item| !env.iter().any(|(name, _)| item["name"] == *name))
+            .filter(|item| {
+                !item["name"].as_str().is_some_and(|existing| {
+                    env.iter()
+                        .any(|(name, _)| existing.eq_ignore_ascii_case(name))
+                })
+            })
             .cloned()
             .collect();
         variables.extend(
@@ -237,6 +253,23 @@ fn prepare(
         )?);
     }
     Ok(files)
+}
+
+pub fn gateway_environment<'a>(url: &'a str, token: &'a str) -> [(&'static str, &'a str); 12] {
+    [
+        ("ANTHROPIC_API_KEY", ""),
+        ("ANTHROPIC_AUTH_TOKEN", token),
+        ("ANTHROPIC_BASE_URL", url),
+        ("CLAUDE_CODE_ATTRIBUTION_HEADER", "0"),
+        ("CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS", "1"),
+        ("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1"),
+        ("CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY", "1"),
+        ("CLAUDE_CODE_USE_BEDROCK", "0"),
+        ("CLAUDE_CODE_USE_FOUNDRY", "0"),
+        ("CLAUDE_CODE_USE_MANTLE", "0"),
+        ("CLAUDE_CODE_USE_VERTEX", "0"),
+        ("ENABLE_TOOL_SEARCH", "false"),
+    ]
 }
 
 const NEW_LOOK: &str = "claudeCode.newLook";
@@ -571,7 +604,7 @@ mod tests {
         let unrelated = home.join("Cursor/User/settings.json");
         let editor_preferences = json!({
             "editor.fontSize":16,
-            EDITOR_ENV:[{"name":"USER_FLAG","value":"keep"}]
+            EDITOR_ENV:[{"name":"USER_FLAG","value":"keep"},{"name":"anthropic_api_key","value":"original"}]
         });
         ide::write_json(&stable, &editor_preferences).unwrap();
         ide::write_json(&named, &json!({"editor.tabSize":2})).unwrap();
@@ -601,6 +634,16 @@ mod tests {
             assert!(array(&editor, EDITOR_ENV).unwrap().iter().any(|entry| {
                 entry["name"] == "ANTHROPIC_BASE_URL" && entry["value"] == bridge.url
             }));
+            let keys: Vec<_> = array(&editor, EDITOR_ENV)
+                .unwrap()
+                .iter()
+                .filter(|entry| {
+                    entry["name"]
+                        .as_str()
+                        .is_some_and(|name| name.eq_ignore_ascii_case("ANTHROPIC_API_KEY"))
+                })
+                .collect();
+            assert_eq!(keys, vec![&json!({"name":"ANTHROPIC_API_KEY","value":""})]);
         }
         assert_eq!(
             parse(&fs::read_to_string(&unrelated).unwrap()).unwrap(),
