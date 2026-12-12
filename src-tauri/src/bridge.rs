@@ -13,6 +13,7 @@ use axum::{
 };
 use serde::Serialize;
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 use tokio::{net::TcpListener, sync::watch, task::JoinHandle};
 use zeroize::Zeroizing;
@@ -73,10 +74,35 @@ pub struct ModelRoute {
     pub group: String,
 }
 
+const DESKTOP_MODEL_PREFIX: &str = "api-army/claude-sonnet-5-";
+
 impl ModelRoute {
     pub fn reasoning_efforts(&self) -> &[String] {
         self.model.reasoning_efforts(&self.group)
     }
+
+    pub fn claude_desktop_id(&self) -> String {
+        if self.model.owned_by == "anthropic" {
+            return self.model.id.clone();
+        }
+
+        // Desktop recognizes versioned Claude IDs in its picker. This ID stays local.
+        let suffix = Sha256::digest(self.model.id.as_bytes());
+        format!("{DESKTOP_MODEL_PREFIX}{suffix:x}")
+    }
+}
+
+fn claude_route<'a>(routes: &'a [ModelRoute], id: &str) -> Option<&'a ModelRoute> {
+    routes
+        .iter()
+        .find(|route| route.model.id == id)
+        .or_else(|| {
+            if id.starts_with(DESKTOP_MODEL_PREFIX) {
+                routes.iter().find(|route| route.claude_desktop_id() == id)
+            } else {
+                None
+            }
+        })
 }
 #[derive(Clone)]
 struct BridgeState {
@@ -232,13 +258,12 @@ async fn find_model(
     if !authorized(&headers, &state) {
         return failure_response(Failure::new("invalid_local_token", 401));
     }
-    match state
-        .models
-        .borrow()
-        .iter()
-        .find(|route| route.model.id == id)
-    {
-        Some(route) => Json(model_data(&route.model)).into_response(),
+    match claude_route(&state.models.borrow(), &id) {
+        Some(route) => {
+            let mut item = model_data(&route.model);
+            item["id"] = json!(id);
+            Json(item).into_response()
+        }
         None => failure_response(Failure::new("model_unavailable", 404)),
     }
 }
@@ -251,25 +276,21 @@ async fn messages(
     if !authorized(&headers, &state) {
         return failure_response(Failure::new("invalid_local_token", 401));
     }
-    let request = match body {
+    let mut request = match body {
         Ok(Json(request)) => request,
         Err(error) if error.status() == StatusCode::PAYLOAD_TOO_LARGE => {
             return failure_response(Failure::new("request_too_large", 413));
         }
         Err(_) => return failure_response(Failure::new("invalid_request", 400)),
     };
-    let route = state
-        .models
-        .borrow()
-        .iter()
-        .find(|route| route.model.id == request.model)
-        .cloned();
+    let route = claude_route(&state.models.borrow(), &request.model).cloned();
     let Some(route) = route else {
         state
             .journal
             .record(&request.model, "model_unavailable", None);
         return failure_response(Failure::new("model_unavailable", 404));
     };
+    let client_model = std::mem::replace(&mut request.model, route.model.id.clone());
     let efforts = route.reasoning_efforts();
     let effort = request
         .reasoning_effort()
@@ -281,11 +302,12 @@ async fn messages(
     };
 
     match result {
-        Ok((message, id, tokens)) => {
+        Ok((mut message, id, tokens)) => {
             state.usage.record("Claude Code", &request.model, tokens);
             state
                 .journal
                 .record(&request.model, "completed", id.clone());
+            message["model"] = json!(client_model);
             let mut response = if request.stream {
                 let events = stream_events(&message).into_iter().map(|(name, data)| {
                     Ok::<_, Infallible>(Event::default().event(name).data(data.to_string()))
@@ -539,8 +561,27 @@ mod tests {
             .unwrap();
         assert_eq!(response.status(), 404);
 
-        for model in ["anthropic/qa-model", "openai/qa-model"] {
-            request["model"] = json!(model);
+        let desktop_id = bridge.models()[1].claude_desktop_id();
+        let model_details: Value = client
+            .get(format!("{list}/{desktop_id}"))
+            .bearer_auth(bridge.token.as_str())
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(model_details["id"], desktop_id);
+        assert_eq!(model_details["display_name"], "openai/qa-model");
+
+        for (client_model, upstream_model) in [
+            ("anthropic/qa-model", "anthropic/qa-model"),
+            ("openai/qa-model", "openai/qa-model"),
+            (&desktop_id, "openai/qa-model"),
+        ] {
+            request["model"] = json!(client_model);
             let response = client
                 .post(&endpoint)
                 .bearer_auth(bridge.token.as_str())
@@ -552,10 +593,11 @@ mod tests {
             assert_eq!(response.headers()["x-request-id"], "qa-reply");
             let events = response.text().await.unwrap();
             assert!(events.contains("event: message_start"));
-            assert!(events.contains(model));
+            assert!(events.contains(client_model));
             assert!(events.contains("All set."));
             assert!(events.contains("event: message_stop"));
             assert_eq!(journal.read()[0].request_id.as_deref(), Some("qa-reply"));
+            assert_eq!(journal.read()[0].model, upstream_model);
         }
 
         let openai = bridge

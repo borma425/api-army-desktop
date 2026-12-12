@@ -36,7 +36,7 @@ pub fn configuration(url: &str, token: &str, models: &[ModelRoute], selected: &s
         .iter()
         .filter(selected_first)
         .chain(models.iter().filter(|route| !selected_first(route)))
-        .map(|route| json!({"name":route.model.id,"labelOverride":route.model.id}))
+        .map(|route| json!({"name":route.claude_desktop_id(),"labelOverride":route.model.id}))
         .collect();
     [
         ("deploymentMode", "3p"),
@@ -290,11 +290,14 @@ mod tests {
 
     #[test]
     fn desktop_policy_uses_the_loopback_gateway_and_keeps_all_verified_models() {
-        let route = |id: &str| ModelRoute {
-            model: serde_json::from_value(json!({"id":id,"owned_by":"fixture"})).unwrap(),
+        let route = |id: &str, provider: &str| ModelRoute {
+            model: serde_json::from_value(json!({"id":id,"owned_by":provider})).unwrap(),
             group: "test".into(),
         };
-        let models = [route("anthropic/example"), route("openai/gpt-6.3-astra")];
+        let models = [
+            route("anthropic/claude-fable-5", "anthropic"),
+            route("openai/gpt-6.3-astra", "openai"),
+        ];
         let values = configuration(
             "http://127.0.0.1:1234",
             "fixture-token",
@@ -308,7 +311,8 @@ mod tests {
         assert_eq!(values["inferenceGatewayBaseUrl"], "http://127.0.0.1:1234");
         assert_eq!(values["inferenceGatewayApiKey"], "fixture-token");
         let catalog: serde_json::Value = serde_json::from_str(&values["inferenceModels"]).unwrap();
-        assert_eq!(catalog[0]["name"], "openai/gpt-6.3-astra");
-        assert_eq!(catalog[1]["name"], "anthropic/example");
+        assert_eq!(catalog[0]["name"], models[1].claude_desktop_id());
+        assert_eq!(catalog[0]["labelOverride"], "openai/gpt-6.3-astra");
+        assert_eq!(catalog[1]["name"], "anthropic/claude-fable-5");
     }
 }
