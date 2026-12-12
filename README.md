@@ -36,6 +36,10 @@ API Army routes requests from the tool’s own harness to your selected models. 
 
 API Army applies the selected integration to local clients that use their standard configuration. Keep API Army open while connected. Turn a switch off to restore that tool’s original settings, then start a new session.
 
+Codex loads the custom catalog when it starts. After API Army updates the catalog, quit and reopen Codex and start a new local chat. You can also select a model in API Army and choose **Set as Codex default** for new chats.
+
+Choose reasoning effort in Codex for models whose API Army group advertises support. Claude Code effort is passed through when the client sends it for a supported model and level. The available levels depend on the selected model and group.
+
 ![The API Army Integration tab shows independent Claude Code and Codex switches, along with usage and settings.](.github/media/integrations.png)
 
 ## Use the API in your own apps

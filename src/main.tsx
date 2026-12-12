@@ -30,14 +30,14 @@ type KeyStatus = {
     resets_at: string | null;
   };
 };
-type View = { key: KeyStatus; models: Model[]; verified: Record<string, string[]>; checkedAt: number; remembered: boolean; storageWarning: boolean };
+type View = { key: KeyStatus; models: Model[]; verified: Record<string, string[]>; checkedAt: number; remembered: boolean; storageWarning: boolean; codexCatalogChanged?: boolean };
 type Appearance = "unavailable" | "mixed" | "default" | "new" | "classic";
 type Failure = { code: string; status: number; retryAfter?: number; requestId?: string };
 type Diagnostic = { at: string; model: string; code: string; requestId: string | null };
 type Page = "models" | "integration" | "logs";
 type Integration = "claude" | "codex";
 type UsageRow = { client: string; model: string; requests: number; input: number; output: number; cached: number; cacheWrite: number; estimatedUsd: number | null; unpricedRequests: number };
-type Action = "restore" | "connect" | "refresh" | "scan" | Integration | "appearance" | "disconnect" | "log";
+type Action = "restore" | "connect" | "refresh" | "scan" | Integration | "codexDefault" | "appearance" | "disconnect" | "log";
 type CheckProgress = { tested: number; total: number };
 
 const CATALOG_SYNC_INTERVAL = 15 * 60 * 1000;
@@ -300,7 +300,10 @@ function App() {
       scanInFlight.current = true;
       try {
         const next = await invoke<View>("sync_catalog");
-        if (active) setView(next);
+        if (active) {
+          setView(next);
+          if (next.codexCatalogChanged) setNotice("codexCatalogChanged");
+        }
       } catch {
         // Keep the last catalog visible when the connection is unavailable.
       } finally {
@@ -319,7 +322,7 @@ function App() {
   }, [integrationEnabled]);
 
   function scanModels() {
-    void run("scan", () => checkModels(true), () => setNotice("scanComplete"));
+    void run("scan", () => checkModels(true), (next) => setNotice(next.codexCatalogChanged ? "codexCatalogChanged" : "scanComplete"));
   }
 
   function toggleIntegration(client: Integration) {
@@ -352,7 +355,13 @@ function App() {
   }
 
   function refreshCatalog() {
-    void run("refresh", () => checkModels(false), () => setNotice("catalogSynced"));
+    void run("refresh", () => checkModels(false), (next) => setNotice(next.codexCatalogChanged ? "codexCatalogChanged" : "catalogSynced"));
+  }
+
+  function setCodexDefault() {
+    if (!model || !modelGroup) return;
+    void run("codexDefault", () => invoke<void>("set_codex_default", { model: model.id, group: modelGroup }),
+      () => setNotice("codexDefaultSet"));
   }
 
   function statusBanner() {
@@ -484,7 +493,10 @@ function App() {
                 <span className="badge ready"><Check size={13} aria-hidden="true" />{t.ready}</span>
                 {modelGroup && <span className="selection-group"><Layers3 size={14} aria-hidden="true" /><bdi>{modelGroup}</bdi></span>}
               </div>
-              <p className="hint">{integrationEnabled ? t.changeModel : t.defaultOnEnable}</p>
+              <p className="hint">{codexEnabled ? t.codexModelHint : integrationEnabled ? t.changeModel : t.defaultOnEnable}</p>
+              {codexEnabled && <button className="secondary" type="button" onClick={setCodexDefault} disabled={controlsDisabled}>
+                <Monitor size={16} aria-hidden="true" />{t.setCodexDefault}
+              </button>}
               {!integrationEnabled && <button className="secondary" type="button" onClick={() => go("integration")}>
                 <Link2 size={16} aria-hidden="true" />{t.integration}
               </button>}

@@ -35,6 +35,19 @@ pub struct Messages {
 struct InputMessage {
     role: String,
     content: Value,
+    #[serde(default)]
+    output_config: Value,
+}
+
+impl Messages {
+    pub fn reasoning_effort(&self) -> Option<&str> {
+        self.messages
+            .iter()
+            .rev()
+            .filter(|message| message.role == "system")
+            .find_map(|message| message.output_config["effort"].as_str())
+            .or_else(|| self.output_config["effort"].as_str())
+    }
 }
 
 #[derive(Deserialize)]

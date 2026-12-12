@@ -1,4 +1,4 @@
-use std::time::Duration;
+use std::{collections::BTreeMap, time::Duration};
 
 use reqwest::{Client, Response, StatusCode, Url, header};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
@@ -72,11 +72,17 @@ pub struct Model {
     pub output_modalities: Vec<String>,
     #[serde(default)]
     pub groups: Vec<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub reasoning_efforts: BTreeMap<String, Vec<String>>,
 }
 
 impl Model {
     pub fn is_text(&self) -> bool {
         self.output_modalities.iter().any(|mode| mode == "text")
+    }
+
+    pub fn reasoning_efforts(&self, group: &str) -> &[String] {
+        self.reasoning_efforts.get(group).map_or(&[], Vec::as_slice)
     }
 }
 
@@ -250,8 +256,12 @@ pub async fn complete_message(
     secret: &str,
     group: &str,
     request: &crate::protocol::Messages,
+    effort: Option<&str>,
 ) -> Result<(Value, Option<String>, Option<crate::usage::Tokens>), Failure> {
-    let body = crate::protocol::to_army(request, group)?;
+    let mut body = crate::protocol::to_army(request, group)?;
+    if let Some(effort) = effort {
+        body["reasoning_effort"] = json!(effort);
+    }
     let (reply, id) = army.complete(secret, &body).await?;
     ensure_model(&reply, &request.model, id.clone())?;
     let message = crate::protocol::from_army(&reply, request).map_err(|error| Failure {
@@ -293,7 +303,8 @@ impl ProbePace {
         };
         tokio::time::sleep_until(start).await;
         tokio::time::timeout(Duration::from_secs(35), async {
-            let (message, request_id, _) = complete_message(army, secret, group, request).await?;
+            let (message, request_id, _) =
+                complete_message(army, secret, group, request, None).await?;
             Ok((message, request_id))
         })
         .await

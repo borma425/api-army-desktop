@@ -1,6 +1,6 @@
 [package]
 name = "api-army"
-version = "0.4.5"
+version = "0.4.6"
 description = "Connect coding tools to Borminto API Army."
 edition = "2024"
 license = "MIT"

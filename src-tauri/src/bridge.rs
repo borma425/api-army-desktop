@@ -73,6 +73,11 @@ pub struct ModelRoute {
     pub group: String,
 }
 
+impl ModelRoute {
+    pub fn reasoning_efforts(&self) -> &[String] {
+        self.model.reasoning_efforts(&self.group)
+    }
+}
 #[derive(Clone)]
 struct BridgeState {
     usage: Usage,
@@ -253,19 +258,26 @@ async fn messages(
         }
         Err(_) => return failure_response(Failure::new("invalid_request", 400)),
     };
-    let group = state
+    let route = state
         .models
         .borrow()
         .iter()
         .find(|route| route.model.id == request.model)
-        .map(|route| route.group.clone());
-    let Some(group) = group else {
+        .cloned();
+    let Some(route) = route else {
+        state
+            .journal
+            .record(&request.model, "model_unavailable", None);
         return failure_response(Failure::new("model_unavailable", 404));
     };
+    let efforts = route.reasoning_efforts();
+    let effort = request
+        .reasoning_effort()
+        .filter(|effort| efforts.iter().any(|allowed| allowed == effort));
     let mut stopped = state.stopped.clone();
     let result = tokio::select! {
         _ = stopped.wait_for(|stopped| *stopped) => Err(Failure::new("local_connection_closed", 503)),
-        result = complete_message(&state.army, &state.secret, &group, &request) => result,
+        result = complete_message(&state.army, &state.secret, &route.group, &request, effort) => result,
     };
 
     match result {
@@ -310,19 +322,20 @@ async fn respond(
         _ => return failure_response(Failure::new("invalid_request", 400)),
     };
     let model = request["model"].as_str().unwrap_or_default();
-    let group = state
+    let route = state
         .models
         .borrow()
         .iter()
         .find(|route| route.model.id == model)
-        .map(|route| route.group.clone());
-    let Some(group) = group else {
+        .cloned();
+    let Some(route) = route else {
+        state.journal.record(model, "model_unavailable", None);
         return failure_response(Failure::new("model_unavailable", 404));
     };
     let mut stopped = state.stopped.clone();
     let result = tokio::select! {
         _ = stopped.wait_for(|stopped| *stopped) => Err(Failure::new("local_connection_closed", 503)),
-        result = forward_response(&state, &request, &group, model) => result,
+        result = forward_response(&state, &request, &route) => result,
     };
     match result {
         Ok((reply, id)) => {
@@ -350,10 +363,21 @@ async fn respond(
 async fn forward_response(
     state: &BridgeState,
     request: &Value,
-    group: &str,
-    model: &str,
+    route: &ModelRoute,
 ) -> Result<(Value, Option<String>), Failure> {
-    let (body, names) = responses::to_chat(request, group)?;
+    let model = &route.model.id;
+    let (mut body, names) = responses::to_chat(request, &route.group)?;
+    if let Some(effort) = request.pointer("/reasoning/effort").and_then(Value::as_str) {
+        if route
+            .reasoning_efforts()
+            .iter()
+            .any(|allowed| allowed == effort)
+        {
+            body["reasoning_effort"] = json!(effort);
+        } else if effort != "none" {
+            return Err(Failure::new("unsupported_reasoning_effort", 400));
+        }
+    }
     let (reply, id) = state.army.complete(&state.secret, &body).await?;
     ensure_model(&reply, model, id.clone())?;
     state
@@ -392,6 +416,9 @@ fn failure_response(error: Failure) -> Response {
         }
         "tools_unsupported" | "unsupported_content" => {
             "The request uses a capability unavailable through the selected API Army model."
+        }
+        "unsupported_reasoning_effort" => {
+            "Select a reasoning effort supported by this model. If the catalog changed, restart Codex and start a new chat."
         }
         "upstream_timeout" => "API Army timed out while waiting for the selected model.",
         "request_too_large" => "The request exceeds the API Army desktop size limit.",
@@ -434,6 +461,7 @@ mod tests {
                 assert_eq!(body["models"], json!([model]));
                 assert_eq!(body["group"], group);
                 assert_eq!(body["stream"], false);
+                assert_eq!(body["reasoning_effort"], "xhigh");
                 (
                     [("x-request-id", "qa-reply")],
                     Json(json!({
@@ -461,6 +489,7 @@ mod tests {
                         created: None,
                         output_modalities: vec!["text".into()],
                         groups: vec![group.into()],
+                        reasoning_efforts: [(group.into(), vec!["xhigh".into()])].into(),
                     },
                     group: group.into(),
                 })
@@ -498,7 +527,8 @@ mod tests {
         let endpoint = format!("{}/v1/messages", bridge.url);
         let mut request = json!({
             "model":"other/model","max_tokens":64,"stream":true,
-            "messages":[{"role":"user","content":"Hello"}]
+            "output_config":{"effort":"medium"},
+            "messages":[{"role":"user","content":"Hello"},{"role":"system","content":[],"output_config":{"effort":"xhigh"}}]
         });
         let response = client
             .post(&endpoint)
@@ -554,6 +584,38 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(removed.status(), 404);
+        assert_eq!(journal.read()[0].code, "model_unavailable");
+        let codex = Bridge::start(
+            Army::for_test(base.parse().unwrap()),
+            Arc::new(Zeroizing::new("qa-upstream".into())),
+            journal.clone(),
+            bridge.models(),
+            Client::Codex,
+            Usage::default(),
+        )
+        .await
+        .unwrap();
+        let endpoint = format!("{}/v1/responses", codex.url);
+        let mut request = json!({"model":"openai/qa-model","input":"Hello","reasoning":{"effort":"xhigh"},"stream":true});
+        let response = client
+            .post(&endpoint)
+            .bearer_auth(codex.token.as_str())
+            .json(&request)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 200);
+        assert!(response.text().await.unwrap().contains("All set."));
+        request["reasoning"]["effort"] = json!("ultra");
+        let response = client
+            .post(endpoint)
+            .bearer_auth(codex.token.as_str())
+            .json(&request)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 400);
+        assert_eq!(journal.read()[0].code, "unsupported_reasoning_effort");
         drop(bridge);
         server.abort();
     }

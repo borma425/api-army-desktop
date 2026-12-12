@@ -103,6 +103,7 @@ impl Connection {
             checked_at: self.checked_at,
             remembered: self.remembered,
             storage_warning: self.storage_warning,
+            codex_catalog_changed: false,
         }
     }
 }
@@ -116,6 +117,7 @@ struct View {
     checked_at: i64,
     remembered: bool,
     storage_warning: bool,
+    codex_catalog_changed: bool,
 }
 
 #[derive(Default)]
@@ -500,7 +502,7 @@ async fn sync_models(
         connection.checked_at = chrono::Utc::now().timestamp();
     }
     save_models(app, connection);
-    let view = connection.view();
+    let mut view = connection.view();
     let claude_update = (|| {
         if let Some(active) = &mut session.claude {
             let routes = catalog_routes(
@@ -534,6 +536,7 @@ async fn sync_models(
                 } else {
                     active.profile.update_models(&routes)?;
                     active.picker_synced = true;
+                    view.codex_catalog_changed = true;
                 }
             }
         }
@@ -719,6 +722,34 @@ async fn set_codex_enabled(
 }
 
 #[tauri::command]
+async fn set_codex_default(
+    app: State<'_, App>,
+    model: String,
+    group: String,
+) -> Result<(), Failure> {
+    let mut session = app.session.lock().await;
+    let connection = session.connection.as_ref().ok_or_else(disconnected)?;
+    let routes = catalog_routes(
+        &connection.models,
+        connection.key.group.as_deref(),
+        &group,
+        &verified_models(&connection.checks),
+    );
+    if !routes
+        .iter()
+        .any(|route| route.model.id == model && route.group == group)
+    {
+        return Err(Failure::new("model_unavailable", 404));
+    }
+    let active = session.codex.as_mut().ok_or_else(disconnected)?;
+    active.profile.set_default(&routes, &model)?;
+    active.bridge.set_models(routes);
+    active.preferred_group = group;
+    active.picker_synced = true;
+    Ok(())
+}
+
+#[tauri::command]
 async fn codex_enabled(app: State<'_, App>) -> Result<bool, Failure> {
     let session = app.session.lock().await;
     if session.codex.is_none() {
@@ -786,6 +817,7 @@ pub fn run() {
             set_claude_enabled,
             codex_enabled,
             set_codex_enabled,
+            set_codex_default,
             claude_appearance,
             set_claude_appearance,
             session_usage,

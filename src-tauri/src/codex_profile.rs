@@ -15,10 +15,11 @@ use crate::{
 };
 
 const PROVIDER: &str = "api_army";
-const FIELDS: [&str; 4] = [
+const FIELDS: [&str; 5] = [
     "model_provider",
     "model",
     "model_catalog_json",
+    "model_reasoning_effort",
     "web_search",
 ];
 
@@ -79,6 +80,13 @@ impl CodexProfile {
 
         settings["model_provider"] = value(PROVIDER);
         settings["model"] = value(selected);
+        if let Some(selected) = bridge
+            .models()
+            .iter()
+            .find(|route| route.model.id == selected)
+        {
+            align_reasoning(&mut settings, selected);
+        }
         settings["model_catalog_json"] = value(catalog.to_string_lossy().as_ref());
         settings["web_search"] = value("disabled");
         if !settings.contains_key("model_providers") {
@@ -108,40 +116,60 @@ impl CodexProfile {
         if read(&data.config)? != data.original {
             return Err(invalid_toml());
         }
-        write_models(&profile.catalog, &bridge.models())?;
+        write_models(&profile.catalog, &bridge.models(), Some(selected))?;
         ide::write_file(&data.config, &data.installed)?;
         Ok(profile)
     }
 
     pub fn update_models(&self, routes: &[ModelRoute]) -> Result<(), Failure> {
-        self.write_models(routes).map_err(|_| settings_error())
+        self.write_models(routes, None)
+            .map_err(|_| settings_error())
     }
 
-    fn write_models(&self, routes: &[ModelRoute]) -> io::Result<()> {
+    pub fn set_default(&self, routes: &[ModelRoute], model: &str) -> Result<(), Failure> {
+        self.write_models(routes, Some(model))
+            .map_err(|_| settings_error())
+    }
+
+    fn write_models(&self, routes: &[ModelRoute], requested: Option<&str>) -> io::Result<()> {
         let journal = read(&self.recovery)?.ok_or_else(invalid_toml)?;
         let mut backup: Recovery = serde_json::from_str(&journal)?;
         let current = read(&backup.config)?.ok_or_else(invalid_toml)?;
         let mut active = parse(&current)?;
         let selected = active.get("model").and_then(Item::as_str);
-        if active.get("model_provider").and_then(Item::as_str) == Some(PROVIDER)
-            && !routes
-                .iter()
-                .any(|route| Some(route.model.id.as_str()) == selected)
-            && let Some(route) = routes.first()
-        {
-            active["model"] = value(route.model.id.as_str());
+        let next = routes
+            .iter()
+            .find(|route| Some(route.model.id.as_str()) == requested.or(selected))
+            .or_else(|| routes.first());
+        let managed = active.get("model_provider").and_then(Item::as_str) == Some(PROVIDER);
+        if requested.is_some() && !managed {
+            return Err(invalid_toml());
+        }
+        if managed && let Some(route) = next {
+            let next_model = route.model.id.as_str();
+            let model_changed = Some(next_model) != selected;
+            if model_changed {
+                active["model"] = value(next_model);
+            }
+            align_reasoning(&mut active, route);
             let next = active.to_string();
-            if backup.installed == current {
+            if next != current && backup.installed == current {
                 backup.previous_install =
                     Some(std::mem::replace(&mut backup.installed, next.clone()));
                 ide::write_json(&self.recovery, &serde_json::to_value(&backup)?)?;
             }
-            if read(&backup.config)?.as_deref() != Some(&current) {
-                return Err(invalid_toml());
+            if next != current {
+                if read(&backup.config)?.as_deref() != Some(&current) {
+                    return Err(invalid_toml());
+                }
+                ide::write_file(&backup.config, &next)?;
             }
-            ide::write_file(&backup.config, &next)?;
         }
-        write_models(&self.catalog, routes)
+        write_models(
+            &self.catalog,
+            routes,
+            next.map(|route| route.model.id.as_str()),
+        )
     }
 
     pub fn recover(root: &Path) -> Result<(), Failure> {
@@ -272,15 +300,23 @@ fn restore(journal: &Path) -> io::Result<()> {
     remove(journal)
 }
 
-pub fn catalog(routes: &[ModelRoute]) -> Value {
-    let models: Vec<_> = routes.iter().enumerate().map(|(index, route)| {
+pub fn catalog(routes: &[ModelRoute], selected: Option<&str>) -> Value {
+    let matches_default = |route: &&ModelRoute| Some(route.model.id.as_str()) == selected;
+    let ordered = routes
+        .iter()
+        .filter(matches_default)
+        .chain(routes.iter().filter(|route| !matches_default(route)));
+    let models: Vec<_> = ordered.enumerate().map(|(index, route)| {
         let id = &route.model.id;
+        let efforts: Vec<_> = route.reasoning_efforts().iter()
+            .filter_map(|effort| Some(json!({"effort":effort,"description":effort_label(effort)?})))
+            .collect();
         json!({
             "slug":id, "display_name":id,
             "description":format!("API Army · {}", route.group),
             "base_instructions":"You are a coding assistant. Use the tools available in the current workspace and follow the user’s instructions.",
-            "default_reasoning_level":"none",
-            "supported_reasoning_levels":[{"effort":"none","description":"Provider default"}],
+            "default_reasoning_level":default_effort(route),
+            "supported_reasoning_levels": efforts,
             "shell_type":"shell_command",
             "visibility":"list", "supported_in_api":true, "priority":index,
             "support_verbosity":false,
@@ -293,13 +329,124 @@ pub fn catalog(routes: &[ModelRoute]) -> Value {
     json!({"models":models})
 }
 
-fn write_models(path: &Path, routes: &[ModelRoute]) -> io::Result<()> {
-    ide::write_json(path, &catalog(routes))
+fn effort_label(effort: &str) -> Option<&'static str> {
+    match effort {
+        "none" => Some("No reasoning"),
+        "low" => Some("Low"),
+        "medium" => Some("Medium"),
+        "high" => Some("High"),
+        "xhigh" => Some("Extra high"),
+        "max" => Some("Maximum"),
+        _ => None,
+    }
+}
+
+fn default_effort(route: &ModelRoute) -> &str {
+    let efforts = route.reasoning_efforts();
+    efforts
+        .iter()
+        .map(String::as_str)
+        .find(|effort| *effort == "medium")
+        .or_else(|| {
+            efforts
+                .iter()
+                .map(String::as_str)
+                .find(|effort| effort_label(effort).is_some())
+        })
+        .unwrap_or("none")
+}
+
+fn align_reasoning(settings: &mut DocumentMut, route: &ModelRoute) {
+    if let Some(current) = settings
+        .get("model_reasoning_effort")
+        .and_then(Item::as_str)
+        && !route
+            .reasoning_efforts()
+            .iter()
+            .any(|effort| effort == current)
+    {
+        settings["model_reasoning_effort"] = value(default_effort(route));
+    }
+}
+
+fn write_models(path: &Path, routes: &[ModelRoute], selected: Option<&str>) -> io::Result<()> {
+    ide::write_json(path, &catalog(routes, selected))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn catalog_lists_the_selected_model_first_and_declares_only_group_efforts() {
+        let routes: Vec<ModelRoute> = [
+            (json!({"id":"openai/sol","owned_by":"openai","groups":["one"],"output_modalities":["text"]}), "one"),
+            (json!({"id":"openai/astra","owned_by":"openai","groups":["one","two"],"output_modalities":["text"],
+                "reasoning_efforts":{"one":["low","medium","high","xhigh","max"],"two":["low"]}}), "one"),
+        ].into_iter().map(|(model, group)| ModelRoute {
+            model: serde_json::from_value(model).unwrap(), group: group.into(),
+        }).collect();
+        let entry = &catalog(&routes, Some("openai/astra"))["models"][0];
+        assert_eq!(entry["slug"], "openai/astra");
+        assert_eq!(entry["default_reasoning_level"], "medium");
+        assert_eq!(entry["supported_reasoning_levels"][3]["effort"], "xhigh");
+        assert_eq!(
+            entry["supported_reasoning_levels"]
+                .as_array()
+                .unwrap()
+                .len(),
+            5
+        );
+        let mut config = parse("model_reasoning_effort = 'none'").unwrap();
+        align_reasoning(&mut config, &routes[1]);
+        assert_eq!(config["model_reasoning_effort"].as_str(), Some("medium"));
+    }
+
+    #[test]
+    fn selecting_a_new_default_keeps_all_models_and_restores_the_original_config() {
+        let folder = tempfile::tempdir().unwrap();
+        let root = folder.path();
+        let profile = CodexProfile {
+            recovery: root.join("recovery.json"),
+            catalog: root.join("models.json"),
+            _lock: lock(root).unwrap(),
+        };
+        let config = root.join("config.toml");
+        let original = "model = 'previous'\nmodel_reasoning_effort = 'none'\n";
+        let installed =
+            "model = 'openai/sol'\nmodel_provider = 'api_army'\nmodel_reasoning_effort = 'none'\n";
+        ide::write_file(&config, installed).unwrap();
+        ide::write_json(
+            &profile.recovery,
+            &json!(Recovery {
+                config: config.clone(),
+                catalog: profile.catalog.clone(),
+                original: Some(original.into()),
+                installed: installed.into(),
+                previous_install: None,
+            }),
+        )
+        .unwrap();
+        let routes: Vec<ModelRoute> = [
+            json!({"id":"openai/sol","owned_by":"openai","groups":["one"],"output_modalities":["text"]}),
+            json!({"id":"openai/astra","owned_by":"openai","groups":["one"],"output_modalities":["text"],
+                "reasoning_efforts":{"one":["low","medium","high","xhigh","max"]}}),
+        ].into_iter().map(|model| ModelRoute {
+            model: serde_json::from_value(model).unwrap(), group: "one".into(),
+        }).collect();
+
+        profile.set_default(&routes, "openai/astra").unwrap();
+
+        let settings = parse(&fs::read_to_string(&config).unwrap()).unwrap();
+        assert_eq!(settings["model"].as_str(), Some("openai/astra"));
+        assert_eq!(settings["model_reasoning_effort"].as_str(), Some("medium"));
+        let catalog: Value =
+            serde_json::from_str(&fs::read_to_string(&profile.catalog).unwrap()).unwrap();
+        assert_eq!(catalog["models"][0]["slug"], "openai/astra");
+        assert_eq!(catalog["models"][1]["slug"], "openai/sol");
+        profile.deactivate().unwrap();
+        assert_eq!(fs::read_to_string(&config).unwrap(), original);
+    }
 
     #[test]
     fn restoring_the_gateway_leaves_user_changes_and_auth_intact() {
