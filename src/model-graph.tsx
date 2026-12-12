@@ -6,7 +6,13 @@ import codex from "./providers/codex-64.png";
 import gemini from "./providers/gemini-64.png";
 import grok from "./providers/grok-64.png";
 
-export type Model = { id: string; owned_by: string; output_modalities: string[]; groups: string[] };
+export type Model = {
+  id: string;
+  owned_by: string;
+  output_modalities: string[];
+  groups: string[];
+  reasoning_efforts?: Record<string, string[]>;
+};
 export type ModelSelection = { id: string; group: string };
 type Branch = { provider: string; models: Model[] };
 type GraphGroup = { group: string; branches: Branch[] };

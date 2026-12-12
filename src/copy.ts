@@ -38,6 +38,7 @@ export const copy = {
   ready: "Verified",
   imageOnly: "Image generation",
   selection: "Selected model",
+  reasoningLevels: "Reasoning levels",
   noSelection: "Choose a model from the catalog",
   on: "On",
   off: "Off",
@@ -115,6 +116,15 @@ export const copy = {
 } as const;
 
 export type Copy = typeof copy;
+
+export const effortNames = new Map([
+  ["none", "None"],
+  ["low", "Low"],
+  ["medium", "Medium"],
+  ["high", "High"],
+  ["xhigh", "Extra High"],
+  ["max", "Maximum"],
+]);
 
 export const failureCopy: Record<string, string> = {
   invalid_api_key: "The key is invalid. Check it in API Army settings.",

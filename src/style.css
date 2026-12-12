@@ -634,6 +634,9 @@ input::placeholder { color: var(--soft); opacity: 1; }
 .selection-meta { flex-wrap: wrap; gap: 8px; }
 .selection-group { color: var(--soft); font-size: .82rem; overflow-wrap: anywhere; }
 .selection-group svg { color: var(--accent); }
+.selection-reasoning { margin: 14px 0 0; font-size: .86rem; }
+.selection-reasoning dt { color: var(--soft); }
+.selection-reasoning dd { margin: 4px 0 0; color: var(--ink); }
 .selection-actions { display: grid; margin-block-start: 14px; gap: 7px; }
 .selection-actions .primary, .selection-actions .secondary { inline-size: 100%; }
 .selection .hint { margin-block-start: 11px; }

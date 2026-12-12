@@ -8,7 +8,7 @@ import {
   ShieldCheck, Terminal,
 } from "lucide-react";
 import "@fontsource-variable/manrope";
-import { copy, failureCopy, type Copy } from "./copy";
+import { copy, effortNames, failureCopy, type Copy } from "./copy";
 import { ModelGraph, type Model, type ModelSelection } from "./model-graph";
 import { UpdateControl, UpdateOffer, useAppUpdate } from "./app-update";
 import mark from "../src-tauri/icons/128x128@2x.png";
@@ -216,6 +216,9 @@ function App() {
   }, [compatible, group, query]);
   const model = selected ? visible.find((item) => item.id === selected.id && item.groups.includes(selected.group)) : undefined;
   const modelGroup = model && selected?.group;
+  const reasoningLevels = modelGroup ? model?.reasoning_efforts?.[modelGroup] ?? [] : [];
+  const reasoningLabels = [...effortNames].filter(([effort]) => reasoningLevels.includes(effort))
+    .map(([, label]) => label);
   const controlsDisabled = Boolean(busy) || updates.installing;
 
   function filterGroup(next: string) {
@@ -505,6 +508,10 @@ function App() {
                 <span className="badge ready"><Check size={13} aria-hidden="true" />{t.ready}</span>
                 {modelGroup && <span className="selection-group"><Layers3 size={14} aria-hidden="true" /><bdi>{modelGroup}</bdi></span>}
               </div>
+              {reasoningLabels.length > 0 && <dl className="selection-reasoning">
+                <dt>{t.reasoningLevels}</dt>
+                <dd>{reasoningLabels.join(", ")}</dd>
+              </dl>}
               <p className="hint">{codexEnabled ? t.codexModelHint : integrationEnabled ? t.changeModel : t.defaultOnEnable}</p>
               {codexEnabled && <button className="secondary" type="button" onClick={setCodexDefault} disabled={controlsDisabled}>
                 <Monitor size={16} aria-hidden="true" />{t.setCodexDefault}

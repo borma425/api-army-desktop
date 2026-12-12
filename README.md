@@ -1,27 +1,26 @@
 <div align="center">
   <img src="src-tauri/icons/128x128@2x.png" width="108" height="108" alt="">
   <h1>API Army</h1>
-  <p><strong>Run API Army models inside your coding tool’s native harness.</strong></p>
-  <p>Use your models in Claude Code and Codex, or call the API directly from the apps you build.</p>
+  <p><strong>Run compatible models inside Claude Code and Codex.</strong></p>
+  <p>Keep the tools, sessions, and approval prompts you already use.</p>
   <p>
     <a href="https://github.com/borma425/api-army-desktop/releases/latest/download/API-Army-Windows-x64-setup.exe"><img src=".github/media/windows-download.png" width="188" height="55" alt="Download the Windows x64 installer"></a>
     <a href="https://github.com/borma425/api-army-desktop/releases/latest/download/API-Army-Linux-x64.deb"><img src=".github/media/linux-download.png" width="188" height="55" alt="Download the Linux x64 Debian package"></a>
   </p>
   <p>
     <a href="https://github.com/borma425/api-army-desktop/releases/latest/download/API-Army-Linux-x64.AppImage">Linux AppImage</a> ·
-    <a href="https://github.com/borma425/api-army-desktop/releases/latest">Release notes</a> ·
-    <a href="https://borminto.com/login">Sign in to Borminto</a>
+    <a href="https://github.com/borma425/api-army-desktop/releases/latest">Release notes</a>
   </p>
 </div>
 
 ![The API Army Models tab shows compatible models from Anthropic, Google, and OpenAI in a demo workspace.](.github/media/models.png)
 
-The Models screenshot shows a demo workspace. Your catalog depends on the models available to your API Army key.
+The Models screenshot shows a demo workspace. Your catalog depends on the models available to your provider key.
 
 ## Get started
 
 1. Download the installer for your system. On Linux, use the Debian package on Debian or Ubuntu, or make the AppImage executable and open it.
-2. Open the API Army dashboard in Borminto and create an application or group key. In the desktop app, connect that key. You can save it in your system credential store or use it for the current session.
+2. Open API Army and connect your provider key. You can save the key in your system credential store or use it for the current session.
 3. In **Models**, choose a default model and group. In **Integration**, turn on the tool you use.
 4. Start a new session in that tool. Reload an open editor or restart an open client so it picks up the connection.
 
@@ -65,15 +64,7 @@ Reasoning effort controls how much work a model can put into a reply. Lower leve
 - In **Codex**, select a model, then choose its reasoning level in the composer.
 - In **Claude Code**, use the effort picker when your editor shows it, or run `/effort` in a Claude Code terminal session. [Claude Code effort settings](https://code.claude.com/docs/en/model-config#adjust-effort-level)
 
-The options depend on the client, model, and API Army group. API Army forwards the level when the selected route supports it. [OpenAI reasoning guide](https://developers.openai.com/api/docs/guides/reasoning)
-
-## Use the API in your own apps
-
-Use API Army as one OpenAI-compatible provider for client apps, chatbots, and backend automations. Group your model sources in the Borminto dashboard and call every group available to your application key through `https://borminto.com/api/v1`. Keep the key on your backend and use model IDs returned by `GET /api/v1/models`. [API quickstart](https://docs.borminto.com/quickstart)
-
-**Use OpenRouter as a backup source.** Add OpenRouter as an OpenAI-compatible source in the same group using your OpenRouter API key. Put its source ID after your primary sources in `provider.order`. Leave `provider.allow_fallbacks` enabled. When a primary source reaches its limit or rejects a request in a way that permits fallback, API Army can try OpenRouter within that request. Your app keeps using the same API Army key. The response’s `provider` field identifies the source that answered. [Routing guide](https://docs.borminto.com/api-army/routing)
-
-**Cover outages and API Army key limits.** In your backend, configure a direct OpenRouter fallback with its own key for eligible outages or an exhausted API Army allowance. Choose a backup model with the capabilities your app needs and send yourself an email when the fallback activates. Set a spending cap in OpenRouter to control backup costs.
+Select a model in **Models** to see the reasoning levels available for its group. The options in your coding tool also depend on what the client supports. [OpenAI reasoning guide](https://developers.openai.com/api/docs/guides/reasoning)
 
 ## Models, usage, and logs
 
