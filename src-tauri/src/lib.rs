@@ -9,6 +9,8 @@ mod updater;
 mod usage;
 #[cfg(windows)]
 mod windows_claude;
+#[cfg(windows)]
+mod windows_claude_policy;
 
 use std::{
     collections::BTreeMap,
@@ -162,10 +164,14 @@ impl App {
 
     fn stop_claude(&self, session: &mut Session) -> Result<(), Failure> {
         if let Some(active) = &session.claude {
+            #[cfg(windows)]
+            windows_claude_policy::DesktopPolicy::new(&self.root).restore()?;
             active.profile.deactivate()?;
             session.claude.take();
         } else {
             ClaudeProfile::recover(&self.root)?;
+            #[cfg(windows)]
+            windows_claude_policy::DesktopPolicy::new(&self.root).restore()?;
         }
         Ok(())
     }
@@ -661,32 +667,39 @@ async fn claude_enabled(app: State<'_, App>) -> Result<bool, Failure> {
     let session = app.session.lock().await;
     if session.claude.is_none() {
         ClaudeProfile::recover(&app.root)?;
+        #[cfg(windows)]
+        windows_claude_policy::DesktopPolicy::new(&app.root).restore()?;
     }
     Ok(session.claude.is_some())
 }
 
 #[cfg(windows)]
 #[tauri::command]
-async fn launch_claude(app: State<'_, App>) -> Result<windows_claude::Launch, Failure> {
+async fn launch_claude(app: State<'_, App>, model: Option<String>) -> Result<(), Failure> {
     let session = app.session.lock().await;
     let active = session
         .claude
         .as_ref()
         .ok_or_else(|| Failure::new("claude_integration_off", 409))?;
-    let home = app.home.clone();
-    let config = app.config.clone();
-    let editors: Vec<_> = ide::claude_editors(&home, &config)
-        .filter(|name| {
-            claude_profile::editor_uses_gateway(
-                &config.join(name).join("User/settings.json"),
-                &active.bridge,
-            )
+    let models = active.bridge.models();
+    let selected = models
+        .iter()
+        .find(|route| Some(&route.model.id) == model.as_ref())
+        .or_else(|| {
+            models
+                .iter()
+                .find(|route| route.model.owned_by == "anthropic")
         })
-        .collect();
+        .or_else(|| models.first())
+        .ok_or_else(|| Failure::new("no_compatible_models", 422))?
+        .model
+        .id
+        .clone();
+    let root = app.root.clone();
     let url = active.bridge.url.clone();
     let token = active.bridge.token.clone();
     tauri::async_runtime::spawn_blocking(move || {
-        windows_claude::launch(&home, &config, &editors, &url, &token)
+        windows_claude::launch(&root, &url, token.as_str(), &models, &selected)
     })
     .await
     .map_err(|_| Failure::new("claude_launch_failed", 500))?

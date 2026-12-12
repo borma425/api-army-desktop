@@ -5,7 +5,6 @@ use std::{
     os::windows::{
         ffi::OsStringExt,
         io::{AsRawHandle, FromRawHandle, OwnedHandle},
-        process::CommandExt,
     },
     path::{Path, PathBuf},
     process::Command,
@@ -14,14 +13,15 @@ use std::{
 
 use windows_sys::Win32::{
     Foundation::{ERROR_SUCCESS, HWND, LPARAM, WAIT_OBJECT_0},
+    Storage::Packaging::Appx::{GetPackageFamilyName, GetPackagesByPackageFamily},
     System::{
         Registry::{
             HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, RRF_RT_REG_EXPAND_SZ, RRF_RT_REG_SZ,
             RegGetValueW,
         },
         Threading::{
-            CREATE_NEW_CONSOLE, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
-            PROCESS_SYNCHRONIZE, QueryFullProcessImageNameW, WaitForSingleObject,
+            OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
+            QueryFullProcessImageNameW, WaitForSingleObject,
         },
     },
     UI::WindowsAndMessaging::{
@@ -30,38 +30,17 @@ use windows_sys::Win32::{
     },
 };
 
-use crate::{army::Failure, bridge::Secret, claude_profile::gateway_environment, ide};
+use crate::{
+    army::Failure,
+    bridge::ModelRoute,
+    ide,
+    windows_claude_policy::{DesktopPolicy, wide},
+};
+
+#[cfg(test)]
+use crate::claude_profile::gateway_environment;
 
 const CLOSE_TIMEOUT_MS: u32 = 12_000;
-
-struct Editor {
-    executables: &'static [&'static str],
-    install_dirs: &'static [&'static str],
-}
-
-fn editor(name: &str) -> Option<Editor> {
-    let (executables, install_dirs): (&[_], &[_]) = match name {
-        "Code" => (&["Code.exe"], &["Microsoft VS Code"]),
-        "Code - Insiders" => (&["Code - Insiders.exe"], &["Microsoft VS Code Insiders"]),
-        "Code - OSS" => (&["Code - OSS.exe"], &["Code - OSS"]),
-        "VSCodium" => (&["VSCodium.exe"], &["VSCodium"]),
-        "Cursor" => (&["Cursor.exe"], &["Cursor"]),
-        "Windsurf" => (&["Windsurf.exe"], &["Windsurf"]),
-        "Antigravity IDE" => (
-            &["Antigravity IDE.exe", "antigravity-ide.exe"],
-            &["Antigravity IDE", r"Google\Antigravity IDE"],
-        ),
-        "Antigravity" => (
-            &["Antigravity.exe"],
-            &["Antigravity", r"Google\Antigravity"],
-        ),
-        _ => return None,
-    };
-    Some(Editor {
-        executables,
-        install_dirs,
-    })
-}
 
 #[derive(Clone, Copy)]
 struct Window {
@@ -88,7 +67,7 @@ fn windows() -> Result<Vec<Window>, Failure> {
     let result =
         unsafe { EnumWindows(Some(collect), (&mut windows as *mut Vec<Window>) as LPARAM) };
     if result == 0 {
-        return Err(Failure::new("claude_editor_discovery_failed", 500));
+        return Err(Failure::new("claude_desktop_discovery_failed", 500));
     }
     Ok(windows)
 }
@@ -121,10 +100,10 @@ fn close_editor(window: Window, process: &OwnedHandle, timeout_ms: u32) -> Resul
         let mut current_pid = 0;
         unsafe { GetWindowThreadProcessId(window.hwnd, &mut current_pid) };
         if current_pid != window.pid || unsafe { PostMessageW(window.hwnd, WM_CLOSE, 0, 0) } == 0 {
-            return Err(Failure::new("claude_editor_still_open", 409));
+            return Err(Failure::new("claude_desktop_still_open", 409));
         }
         if unsafe { WaitForSingleObject(process.as_raw_handle(), timeout_ms) } != WAIT_OBJECT_0 {
-            return Err(Failure::new("claude_editor_still_open", 409));
+            return Err(Failure::new("claude_desktop_still_open", 409));
         }
     }
     Ok(())
@@ -160,60 +139,10 @@ fn app_path(executable: &str) -> Option<PathBuf> {
         })
 }
 
-fn path_executable(executable: &str) -> Option<PathBuf> {
-    env::var_os("PATH").and_then(|path| {
-        env::split_paths(&path)
-            .filter(|directory| directory.is_absolute())
-            .map(|directory| directory.join(executable))
-            .find(|path| path.is_file())
-    })
-}
-
-fn installed_editor(editor: &Editor) -> Option<PathBuf> {
-    editor
-        .executables
-        .iter()
-        .find_map(|executable| editor_path(executable, editor.install_dirs))
-}
-
-fn editor_path(executable: &str, install_dirs: &[&str]) -> Option<PathBuf> {
-    app_path(executable)
-        .or_else(|| {
-            [
-                env::var_os("LOCALAPPDATA").map(|path| PathBuf::from(path).join("Programs")),
-                env::var_os("ProgramFiles").map(PathBuf::from),
-                env::var_os("ProgramFiles(x86)").map(PathBuf::from),
-            ]
-            .into_iter()
-            .flatten()
-            .filter(|root| root.is_absolute())
-            .flat_map(|root| {
-                install_dirs
-                    .iter()
-                    .map(move |dir| root.join(dir).join(executable))
-            })
-            .find(|path| path.is_file())
-        })
-        .or_else(|| path_executable(executable))
-}
-
-fn standalone(home: &Path, config: &Path) -> Option<PathBuf> {
-    let native = home.join(".local/bin/claude.exe");
-    let npm = config.join("npm/claude.cmd");
-    [native, npm]
-        .into_iter()
-        .find(|path| path.is_file())
-        .or_else(|| app_path("claude.exe"))
-        .or_else(|| {
-            env::var_os("LOCALAPPDATA")
-                .map(|path| PathBuf::from(path).join("Microsoft/WinGet/Links/claude.exe"))
-                .filter(|path| path.is_absolute() && path.is_file())
-        })
-        .or_else(|| path_executable("claude.exe"))
-        .or_else(|| path_executable("claude.cmd"))
-}
-
+#[cfg(test)]
 pub(crate) fn terminal_command(path: &Path, home: &Path, bridge_url: &str, token: &str) -> Command {
+    use std::os::windows::process::CommandExt;
+    use windows_sys::Win32::System::Threading::CREATE_NEW_CONSOLE;
     let mut command = Command::new(path);
     command
         .current_dir(home)
@@ -222,61 +151,126 @@ pub(crate) fn terminal_command(path: &Path, home: &Path, bridge_url: &str, token
     command
 }
 
-#[derive(serde::Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum Launch {
-    OpenedEditor,
-    RestartedEditor,
-    OpenedTerminal,
+const PACKAGE_FAMILY: &str = "Claude_pzs8sxrjxfjjc";
+const APP_ID: &str = r"shell:AppsFolder\Claude_pzs8sxrjxfjjc!Claude";
+
+enum Desktop {
+    Packaged,
+    Legacy(PathBuf),
 }
 
-pub fn launch(
-    home: &Path,
-    config: &Path,
-    editor_names: &[&str],
-    bridge_url: &str,
-    token: &Secret,
-) -> Result<Launch, Failure> {
-    let editors: Vec<_> = editor_names
-        .iter()
-        .filter_map(|name| editor(name))
-        .collect();
-    if !editors.is_empty() {
-        let windows = windows()?;
-        for &window in &windows {
+impl Desktop {
+    fn find() -> Result<Self, Failure> {
+        let family = wide(PACKAGE_FAMILY);
+        let mut count = 0;
+        let mut buffer_len = 0;
+        // A nonzero count means this package family is registered for the current Windows user.
+        unsafe {
+            GetPackagesByPackageFamily(
+                family.as_ptr(),
+                &mut count,
+                ptr::null_mut(),
+                &mut buffer_len,
+                ptr::null_mut(),
+            );
+        }
+        if count > 0 {
+            return Ok(Self::Packaged);
+        }
+        let legacy = env::var_os("LOCALAPPDATA")
+            .map(PathBuf::from)
+            .filter(|root| root.is_absolute())
+            .map(|root| root.join(r"AnthropicClaude\Claude.exe"))
+            .filter(|path| path.is_file())
+            .or_else(|| {
+                app_path("Claude.exe").filter(|path| {
+                    path.components()
+                        .any(|part| part.as_os_str().eq_ignore_ascii_case("AnthropicClaude"))
+                })
+            });
+        legacy
+            .map(Self::Legacy)
+            .ok_or_else(|| Failure::new("claude_desktop_missing", 404))
+    }
+
+    fn matches(&self, process: &OwnedHandle) -> bool {
+        match self {
+            Self::Packaged => {
+                let mut family = [0_u16; 128];
+                let mut len = family.len() as u32;
+                let code = unsafe {
+                    GetPackageFamilyName(process.as_raw_handle(), &mut len, family.as_mut_ptr())
+                };
+                code == ERROR_SUCCESS
+                    && len > 0
+                    && String::from_utf16_lossy(&family[..(len - 1) as usize])
+                        .eq_ignore_ascii_case(PACKAGE_FAMILY)
+            }
+            Self::Legacy(executable) => process_executable(process)
+                .is_some_and(|path| path.as_os_str().eq_ignore_ascii_case(executable)),
+        }
+    }
+
+    fn close(&self) -> Result<(), Failure> {
+        let running = windows()?;
+        for &window in &running {
             let Some(process) = open_process(window.pid) else {
                 continue;
             };
-            let Some(path) = process_executable(&process) else {
-                continue;
-            };
-            let Some(name) = path.file_name() else {
-                continue;
-            };
-            if !editors
-                .iter()
-                .flat_map(|editor| editor.executables)
-                .any(|executable| name.to_string_lossy().eq_ignore_ascii_case(executable))
-            {
+            if !self.matches(&process) {
                 continue;
             }
-            if windows.iter().filter(|item| item.pid == window.pid).count() != 1 {
-                return Err(Failure::new("claude_editor_multiple_windows", 409));
+            if running.iter().filter(|item| item.pid == window.pid).count() != 1 {
+                return Err(Failure::new("claude_desktop_still_open", 409));
             }
-            close_editor(window, &process, CLOSE_TIMEOUT_MS)?;
-            ide::spawn(Command::new(path), "claude_launch_failed")?;
-            return Ok(Launch::RestartedEditor);
+            if let Err(error) = close_editor(window, &process, CLOSE_TIMEOUT_MS) {
+                // Some Claude Desktop versions hide the window in the tray.
+                // The next shell activation lets those versions load the new policy.
+                if unsafe { IsWindowVisible(window.hwnd) } != 0 {
+                    return Err(error);
+                }
+            }
         }
+        Ok(())
     }
-    if let Some(path) = editors.iter().find_map(installed_editor) {
-        ide::spawn(Command::new(path), "claude_launch_failed")?;
-        return Ok(Launch::OpenedEditor);
+
+    fn open(&self) -> Result<(), Failure> {
+        let command = match self {
+            Self::Packaged => {
+                let root = env::var_os("SystemRoot")
+                    .map(PathBuf::from)
+                    .filter(|root| root.is_absolute())
+                    .ok_or_else(|| Failure::new("claude_launch_failed", 500))?;
+                let mut command = Command::new(root.join("explorer.exe"));
+                command.arg(APP_ID);
+                command
+            }
+            Self::Legacy(executable) => Command::new(executable),
+        };
+        ide::spawn(command, "claude_launch_failed")
     }
-    let path =
-        standalone(home, config).ok_or_else(|| Failure::new("claude_client_missing", 404))?;
-    let command = terminal_command(&path, home, bridge_url, token.as_str());
-    ide::spawn(command, "claude_launch_failed")?;
-    Ok(Launch::OpenedTerminal)
+}
+
+pub fn launch(
+    root: &Path,
+    url: &str,
+    token: &str,
+    models: &[ModelRoute],
+    selected: &str,
+) -> Result<(), Failure> {
+    let desktop = Desktop::find()?;
+    let policy = DesktopPolicy::new(root);
+    let values = super::windows_claude_policy::configuration(url, token, models, selected);
+    if policy.is_applied(&values)? {
+        return desktop.open();
+    }
+    policy.check_available()?;
+    policy.apply(&values)?;
+    if let Err(error) = desktop.close().and_then(|()| desktop.open()) {
+        policy.restore()?;
+        return Err(error);
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -302,10 +296,6 @@ mod tests {
             ),
         )
         .unwrap();
-        assert_eq!(
-            standalone(profile.path(), profile.path()),
-            Some(shim.clone())
-        );
         assert!(
             terminal_command(
                 &shim,
@@ -359,7 +349,7 @@ mod tests {
                 Ok(()) => assert!(!cancel),
                 Err(error) => {
                     assert!(cancel);
-                    assert_eq!(error.code, "claude_editor_still_open");
+                    assert_eq!(error.code, "claude_desktop_still_open");
                 }
             }
         }

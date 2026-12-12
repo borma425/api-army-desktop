@@ -146,30 +146,6 @@ impl ClaudeProfile {
     }
 }
 
-#[cfg(windows)]
-pub fn editor_uses_gateway(settings: &Path, bridge: &Bridge) -> bool {
-    let Some(settings) = read(settings)
-        .ok()
-        .flatten()
-        .and_then(|contents| parse(&contents).ok())
-    else {
-        return false;
-    };
-    settings["claudeCode.disableLoginPrompt"] == true
-        && array(&settings, EDITOR_ENV).is_ok_and(|variables| {
-            [
-                ("ANTHROPIC_BASE_URL", bridge.url.as_str()),
-                ("ANTHROPIC_AUTH_TOKEN", bridge.token.as_str()),
-            ]
-            .iter()
-            .all(|(name, value)| {
-                variables
-                    .iter()
-                    .any(|entry| entry["name"] == *name && entry["value"] == *value)
-            })
-        })
-}
-
 impl Drop for ClaudeProfile {
     fn drop(&mut self) {
         let _ = self.deactivate();

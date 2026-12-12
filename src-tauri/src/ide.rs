@@ -36,10 +36,7 @@ pub fn claude_settings_paths(home: &Path, config: &Path) -> Vec<PathBuf> {
     settings.into_iter().collect()
 }
 
-pub fn claude_editors<'a>(
-    home: &'a Path,
-    config: &'a Path,
-) -> impl Iterator<Item = &'static str> + 'a {
+fn claude_editors<'a>(home: &'a Path, config: &'a Path) -> impl Iterator<Item = &'static str> + 'a {
     EDITORS
         .iter()
         .filter_map(move |&(extension_home, config_name)| {

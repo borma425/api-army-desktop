@@ -36,18 +36,12 @@ type Failure = { code: string; status: number; retryAfter?: number; requestId?: 
 type Diagnostic = { at: string; model: string; code: string; requestId: string | null };
 type Page = "models" | "integration" | "logs";
 type Integration = "claude" | "codex";
-type ClaudeLaunch = "opened_editor" | "restarted_editor" | "opened_terminal";
 type UsageRow = { client: string; model: string; requests: number; input: number; output: number; cached: number; cacheWrite: number; estimatedUsd: number | null; unpricedRequests: number };
 type Action = "restore" | "connect" | "refresh" | "scan" | Integration | "openClaude" | "codexDefault" | "appearance" | "disconnect" | "log";
 type CheckProgress = { tested: number; total: number };
 
 const CATALOG_SYNC_INTERVAL = 15 * 60 * 1000;
 const WINDOWS = /\bWindows\b/.test(navigator.userAgent);
-const CLAUDE_LAUNCH_NOTICE = {
-  opened_editor: "claudeEditorOpened",
-  restarted_editor: "claudeEditorRestarted",
-  opened_terminal: "claudeTerminalOpened",
-} as const;
 
 function failure(value: unknown): Failure {
   if (typeof value === "object" && value && "code" in value && typeof value.code === "string") {
@@ -357,8 +351,8 @@ function App() {
   }
 
   function openClaude() {
-    void run("openClaude", () => invoke<ClaudeLaunch>("launch_claude"),
-      (result) => setNotice(CLAUDE_LAUNCH_NOTICE[result]));
+    void run("openClaude", () => invoke<void>("launch_claude", { model: model?.id ?? null }),
+      () => setNotice("claudeDesktopOpened"));
   }
 
   function changeAppearance(value: string) {

@@ -30,12 +30,12 @@ API Army routes requests from the tool’s own harness to your selected models. 
 
 | Tool | Where you can use it |
 | --- | --- |
-| Claude Code | Terminal and the Claude Code extension in supported editors, including VS Code and Antigravity |
+| Claude Code | Claude Desktop on Windows, terminal, and the extension in supported editors, including VS Code and Antigravity |
 | Codex | Desktop, terminal, and supported editor extensions |
 
 API Army applies the selected integration to local clients that use their standard configuration. Keep API Army open while connected. Turn a switch off to restore that tool’s original settings, then start a new session.
 
-On Windows, turn on **Claude Code** and choose **Open Claude Code**. API Army can reopen a supported editor with the extension installed or open the CLI in a new terminal. Save your work if the editor asks before closing. The CLI uses the API Army connection for the new session.
+On Windows, install Claude Desktop and turn on **Claude Code** in API Army. Choose **Open Claude Desktop** to launch the graphical app with the API Army connection. If Claude is already open, API Army asks it to close before reopening it. Save any work and quit from the app menu or system tray if prompted. Turn off the integration and reopen Claude Desktop to use your original setup again.
 
 Codex loads the custom catalog when it starts. After API Army updates the catalog, quit and reopen Codex and start a new local chat. You can also select a model in API Army and choose **Set as Codex default** for new chats.
 
